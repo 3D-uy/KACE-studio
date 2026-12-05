@@ -75,6 +75,11 @@
                     <span class="power-control-label" data-ui-text="powerLabel">Power</span>
                     <span id="printer-power-state" class="power-control-state">init</span>
                 </button>
+                <button id="printer-emergency-btn" class="btn btn-secondary btn-sm" type="button"
+                        onclick="requestLogicalEmergencyStop()" disabled data-ui-text="emergencyLabel"
+                        data-ui-label="emergencyHint" title="Requests Klipper emergency stop; does not cut electrical power.">
+                    Logical emergency stop
+                </button>
             </div>
 
         </aside>
@@ -122,6 +127,7 @@
         <!-- Main Content Area -->
         <main class="content-area">
             <div id="input-error-summary" class="input-error-summary" role="alert" hidden></div>
+            <div id="flash-error" class="input-error-summary" role="alert" hidden></div>
             <!-- Stage A: Smart SD Card Imager -->
             <section id="imager-tab" class="tab-content active">
                 <div class="header">
@@ -138,12 +144,12 @@
                             <label for="pi-model-select"><span class="brand-orange"><span data-ui-text="step1">STEP 1:</span></span> <span data-ui-text="piModel">RASPBERRY PI MODEL</span></label>
                             <div class="illustrated-select">
                                     <span class="select-logos" aria-hidden="true"><img src="pi_icon.png" alt=""></span>
-                                    <select id="pi-model-select" aria-describedby="pi-model-select-description" aria-label="Raspberry Pi model">
-    <option value="pi5" data-icons="pi_icon.png" title="Raspberry Pi 5, 500 / 500+, and Compute Module 5">Raspberry Pi 5</option>
-    <option value="pi4" data-icons="pi_icon.png" title="Raspberry Pi 4 Model B, 400, and Compute Module 4 / 4S" selected>Raspberry Pi 4</option>
-    <option value="pi3" data-icons="pi_icon.png" title="Raspberry Pi 3 Model A+ / B / B+ and Compute Module 3 / 3+">Raspberry Pi 3</option>
-    <option value="pizero2w" data-icons="pi_icon.png" title="Raspberry Pi Zero 2 W and Compute Module 2 W">Raspberry Pi Zero 2 W</option>
-    <option value="pizerow" data-icons="pi_icon.png" title="Legacy single-core Raspberry Pi Zero W">Raspberry Pi Zero W</option>
+                                    <select id="pi-model-select" aria-describedby="pi-model-select-description">
+    <option value="pi5" data-icons="pi_icon.png" data-ui-title="pi5Hint" title="Raspberry Pi 5, 500 / 500+, and Compute Module 5">Raspberry Pi 5</option>
+    <option value="pi4" data-icons="pi_icon.png" data-ui-title="pi4Hint" title="Raspberry Pi 4 Model B, 400, and Compute Module 4 / 4S" selected>Raspberry Pi 4</option>
+    <option value="pi3" data-icons="pi_icon.png" data-ui-title="pi3Hint" title="Raspberry Pi 3 Model A+ / B / B+ and Compute Module 3 / 3+">Raspberry Pi 3</option>
+    <option value="pizero2w" data-icons="pi_icon.png" data-ui-title="piZero2Hint" title="Raspberry Pi Zero 2 W and Compute Module 2 W">Raspberry Pi Zero 2 W</option>
+    <option value="pizerow" data-icons="pi_icon.png" data-ui-title="piZeroWHint" title="Legacy single-core Raspberry Pi Zero W">Raspberry Pi Zero W</option>
 </select>
                                 </div>
                                 <p id="pi-model-select-description" class="select-description">Raspberry Pi 4 Model B, 400, and Compute Module 4 / 4S</p>
@@ -152,7 +158,7 @@
                         <!-- Step 5: Hostname, paired with the Pi model -->
                         <div class="form-group">
                             <label for="hostname-input"><span class="brand-orange"><span data-ui-text="step5">STEP 5:</span></span> <span data-ui-text="hostnameLabel">HOSTNAME</span></label>
-                            <input type="text" id="hostname-input" value="kace.local" placeholder="e.g. kace.local">
+                            <input type="text" id="hostname-input" value="kace.local" data-ui-placeholder="hostnameExample" placeholder="e.g. kace.local">
                         </div>
 
                         <!-- Step 2: Select OS / Dashboard -->
@@ -160,10 +166,10 @@
                             <label for="bootstrap-ui-select-imager"><span class="brand-orange"><span data-ui-text="step2">STEP 2:</span></span> <span data-ui-text="osDashboard">OS DASHBOARD</span></label>
                             <div class="illustrated-select">
                             <span class="select-logos" aria-hidden="true"><img class="mainsail-select-logo" src="mainsail_logo.png" alt=""><img class="fluidd-select-logo" src="fluidd_logo.png" alt=""></span>
-                            <select id="bootstrap-ui-select-imager" aria-describedby="bootstrap-ui-select-imager-description" aria-label="OS dashboard">
-    <option value="mainsail" data-icons="mainsail_logo.png" title="Mainsail web dashboard control panel" selected>Mainsail OS</option>
-    <option value="fluidd" data-icons="fluidd_logo.png" title="Fluidd web dashboard control panel">Fluidd</option>
-    <option value="both" data-icons="mainsail_logo.png fluidd_logo.png" title="Install both control interfaces side-by-side">Both (Mainsail & Fluidd)</option>
+                            <select id="bootstrap-ui-select-imager" aria-describedby="bootstrap-ui-select-imager-description">
+    <option value="mainsail" data-icons="mainsail_logo.png" data-ui-title="dashboardMainsailHint" title="Mainsail web dashboard control panel" selected>Mainsail OS</option>
+    <option value="fluidd" data-icons="fluidd_logo.png" data-ui-title="dashboardFluiddHint" title="Fluidd web dashboard control panel">Fluidd</option>
+    <option value="both" data-ui-text="dashboardBoth" data-icons="mainsail_logo.png fluidd_logo.png" data-ui-title="dashboardBothHint" title="Install both control interfaces side-by-side">Both (Mainsail & Fluidd)</option>
 </select>
                         </div>
                         <p id="bootstrap-ui-select-imager-description" class="select-description">Mainsail web dashboard control panel</p>
@@ -241,7 +247,7 @@
                             </select>
                         </div>
                         <div class="imager-actions">
-                            <button type="button" class="btn btn-primary" onclick="switchTab('credentials-tab')" style="padding: 8px 24px;">
+                            <button type="button" class="btn btn-primary" onclick="switchTab('credentials-tab', {focusContent: true})" style="padding: 8px 24px;">
                                 <span data-ui-text="next">Next</span> <i class="fa-solid fa-arrow-right" style="margin-left: 6px;"></i>
                             </button>
                         </div>
@@ -263,7 +269,9 @@
                         <div class="credentials-fields">
                             <!-- Step 7: Credentials -->
                             <div class="form-group" style="margin-bottom: 0;">
-                                <label for="ssh-username"><span class="brand-orange"><span data-ui-text="step7">STEP 7:</span></span> <span data-ui-text="accountUsername">ACCOUNT USERNAME</span></label>
+                                <div class="credentials-label-row">
+                                    <label for="ssh-username"><span class="brand-orange"><span data-ui-text="step7">STEP 7:</span></span> <span data-ui-text="accountUsername">ACCOUNT USERNAME</span></label>
+                                </div>
                                 <input type="text" id="ssh-username" value="kace" placeholder="Username" style="margin-bottom: 8px;">
                                 <div class="password-wrapper" style="margin-bottom: 8px;">
                                     <label for="ssh-password" data-password-label="ssh-password">Password</label>
@@ -279,7 +287,7 @@
 
                             <!-- Step 8: WiFi Setup -->
                             <div class="form-group" style="margin-bottom: 0;">
-                                <div class="wifi-label-row">
+                                <div class="credentials-label-row wifi-label-row">
                                     <label for="wifi-ssid"><span class="brand-orange"><span data-ui-text="step8">STEP 8:</span></span> <span data-ui-text="wifiNetwork">WI-FI NETWORK</span></label>
                                     <label for="wifi-security-select" class="wifi-security-label"><span data-ui-text="securityLabel">Security</span>
                                         <select id="wifi-security-select" onchange="toggleWifiSecurity()">
@@ -310,7 +318,7 @@
                                     <label for="ssh-enable" class="service-option-label">
                                         <input type="checkbox" id="ssh-enable"> <span data-ui-text="enableSsh">Enable SSH</span>
                                     </label>
-                                    <button type="button" class="service-info" aria-label="About Enable SSH">
+                                    <button type="button" class="service-info" aria-label="About Enable SSH" data-ui-label="aboutSsh">
                                         <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
                                     </button>
                                     <div class="service-tooltip" role="tooltip"><span data-ui-text="sshHint">Allows KACE Studio to connect to the Pi after it boots and opens the SSH Workspace.</span></div>
@@ -319,7 +327,7 @@
                                     <label for="crowsnest-enable" class="service-option-label">
                                         <input type="checkbox" id="crowsnest-enable"> <span data-ui-text="installCrowsnest">Install Crowsnest (Webcam Streamer)</span>
                                     </label>
-                                    <button type="button" class="service-info" aria-label="About Crowsnest">
+                                    <button type="button" class="service-info" aria-label="About Crowsnest" data-ui-label="aboutCrowsnest">
                                         <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
                                     </button>
                                     <div class="service-tooltip" role="tooltip"><span data-ui-text="crowsnestHint">Installs the webcam streaming service. Leave it disabled when the printer has no camera.</span></div>
@@ -328,7 +336,7 @@
                                     <label for="ssh-password-auth" class="service-option-label">
                                         <input type="checkbox" id="ssh-password-auth" checked> <span data-ui-text="passwordAuth">Enable Password Authentication</span>
                                     </label>
-                                    <button type="button" class="service-info" aria-label="About password authentication">
+                                    <button type="button" class="service-info" aria-label="About password authentication" data-ui-label="aboutPasswordAuth">
                                         <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
                                     </button>
                                     <div class="service-tooltip" role="tooltip"><span data-ui-text="passwordAuthHint">Lets you sign in using the password above. Disable it only when SSH keys are already configured.</span></div>
@@ -337,7 +345,7 @@
                                     <label for="power-relay-enable" class="service-option-label">
                                         <input type="checkbox" id="power-relay-enable" onchange="togglePowerRelaySettings()"> <span data-ui-text="relayEnabled">Pi controls printer power through a GPIO relay</span>
                                     </label>
-                                    <button type="button" class="service-info" aria-label="About GPIO relay power control">
+                                    <button type="button" class="service-info" aria-label="About GPIO relay power control" data-ui-label="aboutRelay">
                                         <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
                                     </button>
                                     <div class="service-tooltip" role="tooltip"><span data-ui-text="relayHint">Use only when a relay wired to the Pi physically switches printer power. It enables Moonraker power control.</span></div>
@@ -346,7 +354,7 @@
                                     <label for="skip-write-verification" class="service-option-label">
                                         <input type="checkbox" id="skip-write-verification"> <span data-ui-text="skipReadback">Skip SD readback verification (faster)</span>
                                     </label>
-                                    <button type="button" class="service-info" aria-label="About SD readback verification">
+                                    <button type="button" class="service-info" aria-label="About SD readback verification" data-ui-label="aboutReadback">
                                         <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
                                     </button>
                                     <div class="service-tooltip" role="tooltip"><span data-ui-text="readbackHint">Not recommended. Verification reads the full image back from the SD card and detects write errors before the card is used.</span></div>
@@ -371,7 +379,7 @@
                                      <label for="power-active-low" class="service-option-label">
                                          <input type="checkbox" id="power-active-low"> <span data-ui-text="activeLow">Signal is active low</span>
                                      </label>
-                                     <button type="button" class="service-info" aria-label="About active low relay signals">
+                                     <button type="button" class="service-info" aria-label="About active low relay signals" data-ui-label="aboutActiveLow">
                                          <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
                                      </button>
                                      <div class="service-tooltip" role="tooltip"><span data-ui-text="activeLowHint">Enable this when the relay turns on when the GPIO signal is low. Check the relay board documentation first.</span></div>
@@ -380,7 +388,7 @@
                                      <label for="restart-klipper-when-powered" class="service-option-label">
                                          <input type="checkbox" id="restart-klipper-when-powered" checked> <span data-ui-text="restartPowered">Restart Klipper when power is enabled</span>
                                      </label>
-                                     <button type="button" class="service-info" aria-label="About restarting Klipper after power is enabled">
+                                     <button type="button" class="service-info" aria-label="About restarting Klipper after power is enabled" data-ui-label="aboutRestart">
                                          <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
                                      </button>
                                      <div class="service-tooltip" role="tooltip"><span data-ui-text="restartHint">Restarts Klipper after the printer powers on so it can reconnect to the controller.</span></div>
@@ -394,7 +402,7 @@
                              <div class="write-action-container" style="position: relative;">
                                  <button class="btn btn-primary btn-block progress-btn" onclick="openFormatModal()" id="flash-action-btn">
                                      <span class="btn-progress-fill" id="btn-progress-fill"></span>
-                                     <span class="btn-text" id="btn-text-content"><i class="fa-solid fa-fire"></i> <span data-ui-text="write">Write</span></span>
+                                     <span class="btn-text" id="btn-text-content"><i class="fa-solid fa-fire" aria-hidden="true"></i> <span data-ui-text="write">Write</span></span>
                                  </button>
                                  <div class="flash-status-container" id="flash-status-container" style="display: none; margin-top: 12px; align-items: center; justify-content: space-between; gap: 8px;">
                                      <span class="status-msg" id="flasher-status-msg" style="font-size: 13px; color: var(--text-secondary); text-overflow: ellipsis; overflow: hidden; white-space: nowrap; flex-grow: 1;">Preparing disk write loops...</span>
@@ -419,10 +427,12 @@
                      </div>
                      <div class="modal-body" style="font-size: 14px; line-height: 1.6; margin-bottom: 24px;">
                          <p style="font-weight: 700; font-size: 15px; color: var(--text-primary); margin-bottom: 10px;"><span data-ui-text="provisioned">SD Card successfully flashed and provisioned!</span></p>
-                         <p style="color: var(--text-secondary); margin: 0;">Please insert the card into your Pi, power it on, and switch to the <strong style="color: var(--primary-color);"><span data-ui-text="navDiscovery">Discovery</span></strong> tab.</p>
+                         <p id="flash-readback-result" style="font-weight: 700; margin-bottom: 8px;" role="status"></p>
+                         <p id="flash-readback-scope" data-ui-text="readbackScope" style="color: var(--text-secondary); margin-bottom: 12px;">Readback checks the written OS image before boot configuration is added. It does not verify subsequent configuration or KACE installation.</p>
+                         <p id="flash-next-steps" data-ui-text="flashNextSteps" style="color: var(--text-secondary); margin: 0;">Safely eject the card, insert it into your Pi, power it on, and open Discovery.</p>
                      </div>
                      <div class="modal-footer" style="display: flex; gap: 12px; justify-content: flex-end;">
-                         <button class="btn btn-secondary" onclick="ejectFlashedDrive()" id="eject-btn" style="padding: 10px 16px; font-weight: 600;"><i class="fa-solid fa-eject"></i> <span data-ui-text="eject">Eject SD Card</span></button>
+                         <button class="btn btn-secondary" onclick="ejectFlashedDrive()" id="eject-btn" style="padding: 10px 16px; font-weight: 600;"><i class="fa-solid fa-eject" aria-hidden="true"></i> <span data-ui-text="eject">Eject SD Card</span></button>
                          <button class="btn btn-success" id="success-done-btn" autofocus onclick="closeSuccessModal()" style="font-weight: 600; padding: 10px 24px;"><span data-ui-text="done">Done</span></button>
                      </div>
                  </div>
@@ -477,7 +487,7 @@
                         <div class="form-group" style="margin-bottom: 0;">
                             <label for="manual-ip" data-ui-text="deviceAddress" style="font-size: 11px; color: var(--text-secondary); margin-bottom: 6px;">Device IP / Hostname</label>
                             <div class="input-row" style="display: flex; gap: 12px;">
-                                <input type="text" id="manual-ip" placeholder="e.g. 192.168.1.50 or kace.local" style="flex-grow: 1;">
+                                <input type="text" id="manual-ip" data-ui-placeholder="hostExample" placeholder="e.g. 192.168.1.50 or kace.local" style="flex-grow: 1;">
                                 <button class="btn btn-secondary" id="manual-connect-btn" data-ui-text="connectTarget" onclick="connectManually()" style="white-space: nowrap; padding: 0 24px;">
                                     Connect to Target
                                 </button>
@@ -534,7 +544,7 @@
                         <div class="bootstrap-stage-bar">
                             <div class="bstage" id="bstage-PACKAGES">
                                 <div class="bstage-dot"></div>
-                                <span>Packages</span>
+                                <span data-ui-text="bootstrapPackages">Packages</span>
                             </div>
                             <div class="bstage" id="bstage-KLIPPER">
                                 <div class="bstage-dot"></div>
@@ -542,7 +552,7 @@
                             </div>
                             <div class="bstage" id="bstage-KLIPPER_FIX">
                                 <div class="bstage-dot"></div>
-                                <span>Svc Patch</span>
+                                <span data-ui-text="bootstrapPatch">Service setup</span>
                             </div>
                             <div class="bstage" id="bstage-MOONRAKER">
                                 <div class="bstage-dot"></div>
@@ -550,19 +560,19 @@
                             </div>
                             <div class="bstage" id="bstage-CONFIGS">
                                 <div class="bstage-dot"></div>
-                                <span>Configs</span>
+                                <span data-ui-text="bootstrapConfigs">Configuration</span>
                             </div>
                             <div class="bstage" id="bstage-MAINSAIL">
                                 <div class="bstage-dot"></div>
-                                <span>Dashboard</span>
+                                <span data-ui-text="bootstrapDashboard">Web interface</span>
                             </div>
                             <div class="bstage" id="bstage-FLUIDD">
                                 <div class="bstage-dot"></div>
-                                <span>Dashboard</span>
+                                <span data-ui-text="bootstrapDashboard">Web interface</span>
                             </div>
                             <div class="bstage" id="bstage-CLIENT_CFG">
                                 <div class="bstage-dot"></div>
-                                <span>UI Config</span>
+                                <span data-ui-text="bootstrapClient">Client configuration</span>
                             </div>
                             <div class="bstage" id="bstage-NGINX">
                                 <div class="bstage-dot"></div>
@@ -570,7 +580,7 @@
                             </div>
                             <div class="bstage" id="bstage-SERVICES">
                                 <div class="bstage-dot"></div>
-                                <span>Services</span>
+                                <span data-ui-text="bootstrapServices">Services</span>
                             </div>
                             <div class="bstage" id="bstage-CROWSNEST">
                                 <div class="bstage-dot"></div>
@@ -588,20 +598,43 @@
                     <section id="kace-workflow-tracker" class="kace-workflow-tracker" style="display: none;" aria-live="polite">
                         <div class="kace-workflow-header">
                             <div>
-                                <span class="kace-workflow-eyebrow">KACE installation</span>
                                 <strong id="kace-workflow-title">Waiting for workflow events</strong>
+                                <span id="kace-workflow-current" class="kace-workflow-current"></span>
                             </div>
                             <div class="kace-workflow-actions">
                                 <button id="kace-firmware-download" class="btn btn-secondary btn-sm" type="button"
                                     style="display: none;" onclick="downloadKaceFirmwareArtifact()">
                                     <i class="fa-solid fa-download"></i> Download firmware
                                 </button>
+                                <button id="kace-configuration-download" class="btn btn-secondary btn-sm" type="button"
+                                    style="display: none;" onclick="downloadKaceConfiguration()">
+                                    <i class="fa-solid fa-download"></i> Download configuration
+                                </button>
+                                <button id="kace-resume-installation" class="btn btn-primary btn-sm" type="button"
+                                    style="display: none;" onclick="resumeKaceInstallation()" disabled>Resume installation</button>
+                                <button id="kace-new-configuration" class="btn btn-secondary btn-sm" type="button"
+                                    style="display: none;" onclick="startKaceConfiguration()" disabled>New configuration</button>
+                                <button id="kace-discover-configurations" class="btn btn-secondary btn-sm" type="button"
+                                    style="display: none;" onclick="discoverKaceConfigurations()" disabled>Find saved configurations</button>
                                 <span id="kace-workflow-status" class="kace-workflow-status">In progress</span>
                             </div>
                         </div>
-                        <ol id="kace-workflow-steps" class="kace-workflow-steps"></ol>
-                        <details><summary>Technical details / Detalles técnicos / Detalhes técnicos</summary><pre id="kace-workflow-advanced"></pre></details>
-                            <div id="kace-workflow-detail" class="kace-workflow-detail"></div>
+                        <div id="kace-firmware-download-status" class="kace-workflow-detail" role="status" hidden></div>
+                        <div id="kace-configuration-download-status" class="kace-workflow-detail" role="status" hidden></div>
+                        <div id="kace-resume-status" class="kace-workflow-detail" role="status" hidden></div>
+                        <div id="kace-configuration-recovery" class="kace-workflow-detail" hidden>
+                            <p id="kace-configuration-recovery-status" role="status"></p>
+                            <label for="kace-configuration-recovery-select" data-ui-text="configurationSelect">Select a saved operation</label>
+                            <select id="kace-configuration-recovery-select" onchange="updateConfigurationRecoverySelection()" disabled></select>
+                            <button id="kace-configuration-recovery-choose" class="btn btn-secondary btn-sm" type="button"
+                                data-ui-text="configurationChoose" onclick="chooseConfigurationRecovery()" disabled>Review selected operation</button>
+                        </div>
+                        <div id="kace-workflow-detail" class="kace-workflow-detail"></div>
+                        <details id="kace-workflow-history" class="kace-workflow-history" ontoggle="if (fitAddon) fitAddon.fit()">
+                            <summary id="kace-workflow-history-label" data-ui-text="workflowHistory">Stages and technical details</summary>
+                            <ol id="kace-workflow-steps" class="kace-workflow-steps"></ol>
+                            <pre id="kace-workflow-advanced"></pre>
+                        </details>
                     </section>
 
                     <!-- Terminal Search Bar -->
@@ -638,6 +671,10 @@
             <div class="modal-body">
                 <p><strong><span data-ui-text="warning">Warning!</span></strong> <span data-ui-text="formatWarning">This operation will completely format the selected storage device:</span></p>
                 <div class="target-drive-summary" id="modal-drive-name">Drive Selection: None</div>
+                <div id="custom-arch-confirmation" hidden>
+                    <p id="custom-arch-summary" style="overflow-wrap:anywhere"></p>
+                    <label><input type="checkbox" id="custom-arch-ack"> <span data-ui-text="customArchAck">If Studio cannot verify this image's architecture, I confirm that I checked its compatibility with the selected Pi and architecture.</span></label>
+                </div>
                 <p><span data-ui-text="partitionsWarning">All existing partitions and data on this drive will be</span> <strong><span data-ui-text="destroyed">permanently destroyed</span></strong><span data-ui-text="cannotUndo">. This action cannot be undone.</span></p>
                 <div id="high-risk-drive-confirmation" style="display: none;">
                     <p><strong><span data-ui-text="highRisk">High-risk destination:</span></strong> <span data-ui-text="highRiskHint">this USB/1394 device appears to be an HDD or SSD.</span></p>

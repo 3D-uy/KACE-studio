@@ -6,6 +6,14 @@ signature**, with independently reproduced build evidence. Signing is deferred
 for this unsigned distribution, not reported as passed.
 Following this checklist does not itself publish, tag, sign, or release anything.
 
+The unsigned `0.6.0-rc.1` Windows x64 bench build comes from Studio commit
+`05c2118896c0f454b9af3000946a6f619b4b14d6`. CI passed the source matrix,
+verified the package and ran its WebView2 smoke test. A second Windows runner
+reproduced the executable byte for byte. Its SHA-256 is
+`dcd9f403f5d1aadae97f7c44acf6b3429e975e265f753f0f80d0994eb160568e`.
+Physical qualification and public release approval remain pending for this build.
+[Bench artifact](https://github.com/3D-uy/KACE-studio/actions/runs/45675094914/artifacts/15050854569) · [CI results](https://github.com/3D-uy/KACE-studio/actions/runs/45675094914)
+
 ## Current unsigned distribution policy
 
 The unsigned distribution must pass source tests, immutable input verification,

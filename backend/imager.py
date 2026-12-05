@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import uuid
 import re
+import shlex
 from backend.sha512_crypt import hash_password
 from backend.provisioning import ImageType, WifiSecurity, validate_provisioning, quote_headless_value
 from backend.resources import resolve_bootstrap_source as _resolve_bootstrap_resource
@@ -78,6 +79,76 @@ status=pending
 attempts=0
 exit_code=0
 """
+
+
+def _first_run_cmdline(path: str) -> tuple[str, str]:
+    """Read a single kernel command line and plan the Studio first-run trigger."""
+    try:
+        with open(path, encoding="utf-8") as source:
+            current = source.read().strip()
+    except FileNotFoundError as exc:
+        raise ValueError("First boot cannot be scheduled: cmdline.txt is missing.") from exc
+    if not current or len(current.splitlines()) != 1 or "\x00" in current:
+        raise ValueError("First boot requires a single nonempty kernel command line.")
+    tokens = shlex.split(current)
+    # A quoted/escaped argument can be interpreted differently by the boot
+    # firmware and systemd. Only an unquoted, literal Studio trigger is reusable.
+    bare_tokens = re.sub(r"""'(?:[^']*)'|"(?:\\.|[^"\\])*"|\\.""", "\x00", current).split()
+    if "--" in tokens:
+        raise ValueError("Cannot safely schedule first boot after a kernel command-line separator.")
+    required = (
+        "systemd.run=/boot/firmware/firstrun.sh",
+        "systemd.run_success_action=reboot",
+        "systemd.run_failure_action=reboot",
+        "systemd.unit=kernel-command-line.target",
+    )
+    missing = []
+    for argument in required:
+        key = argument.split("=", 1)[0]
+        existing = [token for token in tokens if token.partition("=")[0] == key]
+        if not existing:
+            missing.append(argument)
+        elif existing != [argument] or bare_tokens.count(argument) != 1:
+            raise ValueError(f"Conflicting {key} in cmdline.txt; the existing boot action was preserved.")
+    return current, " ".join([current, *missing])
+
+
+def _schedule_first_run(path: str) -> None:
+    current, planned = _first_run_cmdline(path)
+    if current != planned:
+        _write_text_atomically(path, planned + "\n")
+    actual, verified = _first_run_cmdline(path)
+    if actual != verified:
+        raise ValueError("First-run trigger verification failed.")
+
+
+def _first_run_disable_ssh_body() -> str:
+    return r'''
+# Socket activation can start a disabled service. Check both service names
+# and their sockets, resolving aliases to the canonical unit before disabling.
+for unit in ssh.socket sshd.socket ssh.service sshd.service; do
+    load=$(systemctl show --property=LoadState --value "$unit") || [ "$load" = not-found ] || exit 1
+    [ "$load" != not-found ] || continue
+    case "$load" in
+        loaded|masked) ;;
+        *) echo "Cannot determine SSH unit state for $unit" >&2; exit 1 ;;
+    esac
+    canonical=$(systemctl show --property=Id --value "$unit")
+    [ -n "$canonical" ] || exit 1
+    if [ "$load" = masked ]; then
+        systemctl stop "$canonical"
+    else
+        systemctl disable --now "$canonical"
+    fi
+    active=$(systemctl show --property=ActiveState --value "$canonical")
+    enabled=$(systemctl show --property=UnitFileState --value "$canonical")
+    [ "$active" = inactive ] || { echo "SSH unit remains active: $canonical" >&2; exit 1; }
+    case "$enabled" in
+        disabled|masked) ;;
+        *) echo "SSH unit remains enabled or unverified: $canonical" >&2; exit 1 ;;
+    esac
+done
+'''
 
 
 def _build_retryable_first_run(label: str, body: str) -> str:
@@ -652,10 +723,34 @@ try {{
         
     return None
 
-def flash_drive(disk_number: int, image_path: str, progress_callback=None, drive_identity=None, verify_write: bool = True, *, expected_image_sha256=None, expected_image_size=None) -> tuple:
+def validate_readback_evidence(evidence, *, operation_id, drive_identity,
+                               image_sha256, image_size, verify_write):
+    """Accept only the observed writer result for this approved operation."""
+    if not isinstance(evidence, dict) or evidence.get("schema") != "kace-studio-readback/v1":
+        raise ValueError("Missing or invalid writer readback evidence.")
+    if (not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id)
+            or evidence.get("operation_id") != operation_id
+            or type(image_size) is not int or image_size <= 0
+            or not isinstance(image_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", image_sha256)
+            or type(evidence.get("image_size")) is not int
+            or evidence["image_size"] != image_size
+            or evidence.get("image_sha256") != image_sha256
+            or type(verify_write) is not bool
+            or evidence.get("status") != ("verified" if verify_write else "skipped")):
+        raise ValueError("Writer readback evidence does not match the approved operation.")
+    identity = _normalize_disk_identity(drive_identity)
+    if _normalize_disk_identity(evidence.get("disk_identity")) != identity:
+        raise ValueError("Writer readback evidence belongs to another disk.")
+    return {"schema": evidence["schema"], "operation_id": operation_id,
+            "disk_identity": identity, "image_sha256": image_sha256,
+            "image_size": image_size, "status": evidence["status"]}
+
+
+def flash_drive(disk_number: int, image_path: str, progress_callback=None, drive_identity=None, verify_write: bool = True, *, expected_image_sha256=None, expected_image_size=None, operation_id=None) -> tuple[bool, dict | str]:
     """
     Flashes the image block-by-block onto the target drive by spawning
     the elevated helper process kace_writer.py.
+    Returns (True, validated readback evidence), or (False, error message).
     """
     # SEC FIX: Runtime guard replacing assert (assert is disabled with -O).
     if not isinstance(disk_number, int):
@@ -685,7 +780,9 @@ def flash_drive(disk_number: int, image_path: str, progress_callback=None, drive
         return False, "Missing or changed approved image identity."
     if _sha256_file(image_path) != expected_image_sha256:
         return False, "Image changed after approval; refusing to flash."
-    operation_id = uuid.uuid4().hex
+    operation_id = uuid.uuid4().hex if operation_id is None else operation_id
+    if not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+        return False, "Invalid flash operation identity."
     image_contract = {
         "operation_id": operation_id,
         "disk_identity": identity,
@@ -813,6 +910,7 @@ def flash_drive(disk_number: int, image_path: str, progress_callback=None, drive
         return False, "Failed to get process handle for the elevated helper."
         
     error_msg = ""
+    readback = None
     success = False
     try:
         kernel32 = ctypes.windll.kernel32
@@ -858,15 +956,25 @@ def flash_drive(disk_number: int, image_path: str, progress_callback=None, drive
             try:
                 with open(status_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid writer completion status.")
                 if (data.get("status") == "success" and data.get("operation_id") == operation_id
                         and process_exited and exit_code.value == 0):
+                    readback = validate_readback_evidence(
+                        data.get("readback"), operation_id=operation_id, drive_identity=identity,
+                        image_sha256=expected_image_sha256, image_size=image_size,
+                        verify_write=verify_write,
+                    )
                     success = True
                 else:
                     success = False
                     error_msg = f"Helper failed or completion identity mismatched (exit code: {exit_code.value}). " + data.get("message", "")
                 # Clean up status file
                 os.remove(status_file)
-            except Exception:
+            except (ValueError, TypeError) as evidence_error:
+                success = False
+                error_msg = str(evidence_error)
+            except OSError:
                 pass
                 
         if not success and not error_msg:
@@ -879,7 +987,7 @@ def flash_drive(disk_number: int, image_path: str, progress_callback=None, drive
                 f"This may indicate a crash or missing dependency in the writer process."
             )
             
-        return success, error_msg
+        return success, readback if success else error_msg
         
     finally:
         ctypes.windll.kernel32.CloseHandle(hProcess)
@@ -996,6 +1104,9 @@ def inject_config(disk_number: int, hostname: str, wifi_ssid: str, wifi_password
             return False
 
         # C. SSH Enablement
+        cmdline_path = os.path.join(boot_path, "cmdline.txt")
+        if is_prebaked or (wifi_ssid and os.path.isfile(cmdline_path)):
+            _first_run_cmdline(cmdline_path)
         ssh_marker_paths = (
             os.path.join(boot_path, "ssh"),
             os.path.join(boot_path, "ssh.txt"),
@@ -1343,67 +1454,104 @@ SSH_ENABLED='{ssh_enabled_str}'
 
 {hostname_reconciliation}
 
-# ── 1. Detect the pre-existing printer user ──────────────────────────────────
-# On pre-baked images (MainsailOS / FluiddPi) Klipper lives under the default
-# user (pi, mainsail, or fluidd). Find that user before deciding what to do.
+# ── 1. Preserve the original identity before changing accounts ───────────────
+# Separate from attempt/status updates: failures must retain the original home
+# so a retry can repair legacy venv paths even after the login has been renamed.
+IDENTITY_FILE="$BOOT_MNT/kace-firstrun-user.state"
+TARGET_HOME="/home/$TARGET_USER"
+user_recovery() {{
+    echo "Printer user migration requires manual recovery: $*; inspect the identity record and accounts/homes before retrying." >&2
+    exit 1
+}}
+identity_text() {{
+    printf '%s\\n' 'schema=kace-first-run-user/v1' \\
+        "source_user=$SOURCE_USER" "source_uid=$SOURCE_UID" \\
+        "source_home=$SOURCE_HOME" "target_user=$TARGET_USER" "target_home=$TARGET_HOME"
+}}
+validate_original_identity() {{
+    [[ "$SOURCE_USER" =~ ^[a-z_][a-z0-9_-]{{0,31}}$ ]] || user_recovery "invalid original user"
+    [[ "$SOURCE_UID" =~ ^[0-9]+$ ]] && [ "$SOURCE_UID" -ne 0 ] || user_recovery "invalid original UID"
+    [ "$SOURCE_HOME" = "/home/$SOURCE_USER" ] || user_recovery "unexpected original home"
+}}
 SOURCE_USER=""
-for candidate in pi mainsail fluidd; do
-    if id "$candidate" &>/dev/null && [ -d "/home/$candidate/klipper" ]; then
-        SOURCE_USER="$candidate"
-        break
-    fi
-done
-# Fallback: glob any home dir that contains klipper/
-if [ -z "$SOURCE_USER" ]; then
-    for udir in /home/*/klipper; do
-        [ -d "$udir" ] || continue
-        candidate=$(echo "$udir" | cut -d/ -f3)
-        if id "$candidate" &>/dev/null; then
+if [ -L "$IDENTITY_FILE" ]; then
+    user_recovery "identity record is a symlink"
+elif [ -e "$IDENTITY_FILE" ]; then
+    [ -f "$IDENTITY_FILE" ] || user_recovery "identity record is not a file"
+    # Never source this record. Strict round-trip rejects extra/duplicate fields,
+    # malformed records and a changed requested destination.
+    SOURCE_USER=$(sed -n 's/^source_user=//p' "$IDENTITY_FILE")
+    SOURCE_UID=$(sed -n 's/^source_uid=//p' "$IDENTITY_FILE")
+    SOURCE_HOME=$(sed -n 's/^source_home=//p' "$IDENTITY_FILE")
+    validate_original_identity
+    [ "$(cat "$IDENTITY_FILE")" = "$(identity_text)" ] || user_recovery "inconsistent identity record"
+else
+    for candidate in pi mainsail fluidd; do
+        if id "$candidate" &>/dev/null && [ -d "/home/$candidate/klipper" ]; then
             SOURCE_USER="$candidate"
             break
         fi
     done
+    if [ -z "$SOURCE_USER" ]; then
+        for udir in /home/*/klipper; do
+            [ -d "$udir" ] || continue
+            candidate=$(basename "$(dirname "$udir")")
+            if id "$candidate" &>/dev/null; then
+                SOURCE_USER="$candidate"
+                break
+            fi
+        done
+    fi
+    [ -n "$SOURCE_USER" ] || user_recovery "original printer user is unknown"
+    if [ "$SOURCE_USER" = "$TARGET_USER" ] && [ "$ATTEMPTS" -gt 1 ]; then
+        user_recovery "previous migration has no trustworthy original identity record"
+    fi
+    source_record=$(getent passwd "$SOURCE_USER") || user_recovery "original account is unavailable"
+    IFS=: read -r account _ SOURCE_UID _ _ SOURCE_HOME _ <<< "$source_record"
+    [ "$account" = "$SOURCE_USER" ] || user_recovery "original account is inconsistent"
+    validate_original_identity
+    temporary=$(mktemp "${{IDENTITY_FILE}}.tmp.XXXXXX") || user_recovery "identity record could not be created"
+    identity_text > "$temporary" || user_recovery "identity record could not be written"
+    # These flushes are mandatory. A failure stops before groupmod/usermod.
+    sync "$temporary" || user_recovery "identity record could not be flushed"
+    mv -T -- "$temporary" "$IDENTITY_FILE" || user_recovery "identity record could not be published"
 fi
+sync "$IDENTITY_FILE" || user_recovery "published identity record could not be flushed"
+sync "$BOOT_MNT" || user_recovery "identity directory could not be flushed"
 
-# ── 2. User setup ─────────────────────────────────────────────────────────────
-if [ -z "$SOURCE_USER" ]; then
-    if ! id "$TARGET_USER" &>/dev/null; then
-        echo "No existing printer user was found and target user '$TARGET_USER' does not exist." >&2
-        exit 1
-    fi
-    EFFECTIVE_USER="$TARGET_USER"
-    echo "$EFFECTIVE_USER:$HASHED_PW" | chpasswd -e
-elif [ "$TARGET_USER" = "$SOURCE_USER" ]; then
-    # No rename needed — just update the password for the existing/target user.
-    EFFECTIVE_USER="${{SOURCE_USER:-$TARGET_USER}}"
-    echo "$EFFECTIVE_USER:$HASHED_PW" | chpasswd -e
-else
-    # Rename SOURCE_USER → TARGET_USER (mirroring Raspberry Pi Imager behavior).
-
-    # a. Rename the login name and primary group.
-    if id "$TARGET_USER" &>/dev/null; then
-        echo "Refusing to merge existing target user '$TARGET_USER' with '$SOURCE_USER'." >&2
-        exit 1
-    fi
-
+# ── 2. Reconcile the account and required compatibility alias ────────────────
+source_record=$(getent passwd "$SOURCE_USER" || true)
+target_record=$(getent passwd "$TARGET_USER" || true)
+if [ "$SOURCE_USER" != "$TARGET_USER" ] && [ -n "$source_record" ]; then
+    [ -z "$target_record" ] || user_recovery "Refusing to merge existing target user '$TARGET_USER' with '$SOURCE_USER'"
+    IFS=: read -r account _ account_uid _ _ account_home _ <<< "$source_record"
+    [ "$account" = "$SOURCE_USER" ] && [ "$account_uid" = "$SOURCE_UID" ] && \\
+        [ "$account_home" = "$SOURCE_HOME" ] || user_recovery "original account changed"
+    [ -d "$SOURCE_HOME" ] && [ ! -L "$SOURCE_HOME" ] || user_recovery "original home changed"
+    [ ! -e "$TARGET_HOME" ] && [ ! -L "$TARGET_HOME" ] || user_recovery "target home already exists"
     groupmod -n "$TARGET_USER" "$SOURCE_USER" 2>/dev/null || true
-    usermod -l "$TARGET_USER" -d "/home/$TARGET_USER" -m "$SOURCE_USER"
-
-    # b. Backward-compatibility symlink: Python venv shebangs like
-    #    #!/home/pi/klippy-env/bin/python are baked into pre-compiled binaries.
-    #    The symlink lets them keep resolving without rewriting every file.
-    if [ ! -e "/home/$SOURCE_USER" ]; then
-        ln -s "/home/$TARGET_USER" "/home/$SOURCE_USER"
-    fi
-
-    # c. Set the target user's password.
-    echo "$TARGET_USER:$HASHED_PW" | chpasswd -e
-
-    # d. Systemd services (User=/Group= paths) will be patched during the bootstrap
-    #    phase by bootstrap.sh (owned by KACE), keeping the OS imager decoupled from
-    #    Klipper domain logic.
-    echo "Renamed printer user '$SOURCE_USER' -> '$TARGET_USER', home /home/$TARGET_USER"
+    usermod -l "$TARGET_USER" -d "$TARGET_HOME" -m "$SOURCE_USER"
+    target_record=$(getent passwd "$TARGET_USER" || true)
 fi
+[ -n "$target_record" ] || user_recovery "target account is unavailable"
+IFS=: read -r account _ account_uid _ _ account_home _ <<< "$target_record"
+[ "$account" = "$TARGET_USER" ] && [ "$account_uid" = "$SOURCE_UID" ] && \\
+    [ "$account_home" = "$TARGET_HOME" ] || user_recovery "target account does not match saved identity"
+[ -d "$TARGET_HOME" ] && [ ! -L "$TARGET_HOME" ] || user_recovery "target home is incomplete"
+if [ "$SOURCE_USER" != "$TARGET_USER" ]; then
+    if [ -L "$SOURCE_HOME" ]; then
+        [ "$(readlink -f -- "$SOURCE_HOME")" = "$TARGET_HOME" ] || user_recovery "legacy home points elsewhere"
+    elif [ -e "$SOURCE_HOME" ]; then
+        user_recovery "legacy home conflicts with the required alias"
+    else
+        ln -sT -- "$TARGET_HOME" "$SOURCE_HOME"
+    fi
+    [ -L "$SOURCE_HOME" ] && [ "$(readlink -f -- "$SOURCE_HOME")" = "$TARGET_HOME" ] || \\
+        user_recovery "legacy home alias could not be verified"
+fi
+echo "$TARGET_USER:$HASHED_PW" | chpasswd -e
+# bootstrap.sh still owns systemd User=/Group= reconciliation.
+echo "Printer user '$TARGET_USER' and legacy home paths verified."
 
 # ── 3. Configure SSH Password Authentication ──────────────────────────────────
 if [ "$SSH_ENABLED" = "true" ]; then
@@ -1415,11 +1563,11 @@ if [ "$SSH_ENABLED" = "true" ]; then
         echo "PasswordAuthentication no" > /etc/ssh/sshd_config.d/00-kace.conf
         sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
     fi
-    systemctl enable ssh >/dev/null 2>&1 || systemctl enable sshd >/dev/null 2>&1 || true
+    systemctl enable ssh || systemctl enable sshd
     systemctl restart ssh || systemctl restart sshd
+    systemctl is-active --quiet ssh || systemctl is-active --quiet sshd
 else
-    systemctl disable --now ssh >/dev/null 2>&1 || \
-        systemctl disable --now sshd >/dev/null 2>&1 || true
+{_first_run_disable_ssh_body()}
 fi
 
 {_first_run_network_import_body(bool(wifi_ssid))}
@@ -1439,34 +1587,7 @@ fi
                 print(f"[ERROR] Failed writing or verifying firstrun.sh: {e}", file=sys.stderr)
                 raise e
 
-            # Append systemd.run trigger to cmdline.txt
-            if os.path.exists(cmdline_path):
-                try:
-                    with open(cmdline_path, "r") as f:
-                        cmdline_content = f.read().strip()
-                    if "systemd.run=" not in cmdline_content:
-                        # Plain unquoted path — no /bin/sh -c dispatcher.
-                        # The dispatcher caused [^ ]* cleanup regex truncation
-                        # because the quoted string contained embedded spaces.
-                        # Pre-baked images are Bookworm-based; boot is always /boot/firmware.
-                        cmdline_content = (
-                            f"{cmdline_content}"
-                            f" systemd.run=/boot/firmware/firstrun.sh"
-                            f" systemd.run_success_action=reboot"
-                            f" systemd.run_failure_action=reboot"
-                            f" systemd.unit=kernel-command-line.target"
-                        )
-                        _write_text_atomically(cmdline_path, cmdline_content + "\n")
-                        
-                        # Verification check for cmdline.txt patch
-                        with open(cmdline_path, "r", encoding="utf-8") as f_check:
-                            c = f_check.read()
-                        if "systemd.run=" not in c:
-                            raise ValueError("cmdline.txt systemd.run verification failed.")
-                        _dbg(f"Successfully patched and verified cmdline.txt for prebaked firstrun.sh")
-                except Exception as e:
-                    print(f"[ERROR] Failed appending or verifying systemd.run in cmdline.txt: {e}", file=sys.stderr)
-                    raise e
+            _schedule_first_run(cmdline_path)
         else:
             # ── Vanilla RPi OS: write cloud-init artifacts ───────────────────
 
@@ -1611,29 +1732,8 @@ ssh_pwauth: {"true" if effective_password_auth else "false"}
                     print(f"[ERROR] Failed writing firstrun.sh: {e}", file=sys.stderr)
                     raise e
 
-                # Append systemd.run trigger to cmdline.txt so firstrun.sh
-                # executes on the very first boot.
-                # The boot partition is mounted at /boot/firmware/ on
-                # Bookworm/Trixie.
-                if os.path.exists(cmdline_path):
-                    try:
-                        with open(cmdline_path, "r") as f:
-                            cmdline_content = f.read().strip()
-                        if "systemd.run=" not in cmdline_content:
-                            # Plain unquoted path — no /bin/sh -c dispatcher.
-                            # Vanilla Bookworm/Trixie always mounts boot at /boot/firmware.
-                            cmdline_content = (
-                                f"{cmdline_content}"
-                                f" systemd.run=/boot/firmware/firstrun.sh"
-                                f" systemd.run_success_action=reboot"
-                                f" systemd.run_failure_action=reboot"
-                                f" systemd.unit=kernel-command-line.target"
-                            )
-                            _write_text_atomically(cmdline_path, cmdline_content + "\n")
-                            _dbg(f"Appended systemd.run trigger for firstrun.sh to cmdline.txt")
-                    except Exception as e:
-                        print(f"[ERROR] Failed appending systemd.run to cmdline.txt: {e}", file=sys.stderr)
-                        raise e
+                if os.path.isfile(cmdline_path):
+                    _schedule_first_run(cmdline_path)
 
         # M. Preserve the exact release-pinned bootstrap bytes.
         try:

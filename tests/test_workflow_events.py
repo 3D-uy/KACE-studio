@@ -79,14 +79,38 @@ def test_normal_terminal_output_does_not_clear_last_state():
     assert parser.workflows["flow-a"].event == event
 
 
-def test_done_is_delivered_as_the_only_success_state():
+def test_confirmed_archive_event_retains_cursor_across_fragmented_delivery():
+    parser = KaceWorkflowEventParser()
+    line, _ = marker(sequence=7, state="CONFIG_ERROR")
+    parser.feed(line)
+    archived, event = marker(sequence=8, state="DISCARDED")
+    assert parser.feed(archived[:35]) == []
+    assert parser.feed(archived[35:]) == [event]
+    assert parser.feed(line) == []
+    assert parser.workflows["flow-a"].event == event
+
+
+def test_success_states_preserve_legacy_done_but_require_configuration_complete():
     parser = KaceWorkflowEventParser()
     line, event = marker(sequence=20, state="DONE", detail="deployment validated")
 
     assert parser.feed(line) == [event]
-    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
-    assert "const isDone = view.state === 'DONE'" in app_js
-    assert "view.state === 'FLASHED'" not in app_js
+    from tests.test_installation_recovery import APP, HARNESS, run_js
+    workflow = APP[APP.index('const KACE_INSTALLATION_STEPS'):APP.index('function restoreKaceDeploymentManifest')]
+    observer = APP[APP.index('let checkpointWatchToken'):APP.index('let firstBootDiscovery')]
+    run_js(HARNESS + workflow + observer + r'''
+firmwareGeneration = 7;
+for (const [kind,state,completed] of [
+    ['installation','DONE',true], ['installation','FLASHED',false],
+    ['firmware_deployment','COMPLETE',true], ['firmware_deployment','FLASHED',false],
+    ['configuration','COMPLETE',true], ['configuration','DONE',false],
+    ['configuration','PENDING_ACTIVATION',false], ['configuration','FAILED',false]
+]) {
+    const view = {workflowId:'fixture',sequence:1,kind,state,generation:7,data:{language:'English'}};
+    renderKaceWorkflow(view);
+    assert.equal(nodes.get('kace-workflow-status').textContent === workflowText('completed',view), completed, kind+':'+state);
+}
+''')
 
 
 @pytest.mark.parametrize("state", [
@@ -240,7 +264,7 @@ def test_simulated_kace_transcripts_keep_terminal_semantics_observational():
     app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
     assert "'TIMEOUT'" in app_js
     assert "tracker.classList.toggle('success', isDone);" in app_js
-    assert "tracker.classList.toggle('action-required', isActionRequired);" in app_js
+    assert "tracker.classList.toggle('action-required', isActionRequired || isRecovery);" in app_js
     assert "isDone || isActionRequired" not in app_js
     assert "'MEDIA_PREPARED', 'AWAITING_FLASH', 'ACTION_REQUIRED'" in app_js
 
@@ -270,7 +294,7 @@ def test_simulated_kace_transcripts_keep_terminal_semantics_observational():
 
     api = Api()
     api._ssh = ReadOnlySsh()
-    assert api.get_firmware_deployment_manifest() == {**persisted, "generation": 0}
+    assert api.get_firmware_deployment_manifest() == {**persisted, "generation": 0, "download_available": False}
     assert api._ssh.calls == ["kace/deployment-manifest.json"]
 
 
@@ -304,11 +328,15 @@ def test_manifest_reader_is_home_relative_and_size_limited():
     assert session.read_text_file("../etc/passwd") is None
 
 
-def test_api_exposes_only_valid_versioned_deployment_manifest():
-    main_source = (ROOT / "main.py").read_text(encoding="utf-8")
-    method = main_source.split("def get_firmware_deployment_manifest", 1)[1]
-    method = method.split("def get_preferences", 1)[0]
+@pytest.mark.parametrize("payload", [
+    None, [], {"schema": 2, "deployment": {}},
+    {"schema": True, "deployment": {}}, {"schema": 1, "deployment": []},
+])
+def test_api_exposes_only_valid_versioned_deployment_manifest(payload):
+    from unittest.mock import Mock
+    from main import Api
 
-    assert 'read_text_file("kace/deployment-manifest.json")' in method
-    assert 'manifest.get("schema") != 1' in method
-    assert 'manifest.get("deployment")' in method
+    api = Api()
+    api._ssh = Mock(read_text_file=Mock(return_value=json.dumps(payload)))
+    assert api.get_firmware_deployment_manifest() is None
+    api._ssh.read_text_file.assert_called_once_with("kace/deployment-manifest.json")

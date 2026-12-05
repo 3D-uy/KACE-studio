@@ -1,4 +1,5 @@
 import os
+import hashlib
 import sys
 import json
 import re
@@ -8,6 +9,9 @@ import threading
 import time
 import uuid
 import secrets
+import shlex
+import zipfile
+from pathlib import Path, PureWindowsPath
 import webview
 
 # Adjust path to allow absolute imports
@@ -19,6 +23,7 @@ from backend.imager import (
     inject_config,
     _normalize_disk_identity,
     bootstrap_preflight_facts,
+    validate_readback_evidence,
 )
 from backend.provisioning import (
     ImageType,
@@ -26,22 +31,26 @@ from backend.provisioning import (
     ProvisioningValidationError,
     validate_provisioning,
 )
-from backend.ejector import request_safe_eject
+from backend.ejector import EJECT_IDENTITY_FIELDS, request_safe_eject
 from backend.discovery import scan_network, probe_manual_ip, DiscoveryError
-from backend.ssh_client import SSHSession
+from backend.ssh_client import SSHSession, UnknownHostKey
 from backend.power_controller import MoonrakerPowerController, PowerControllerError
 from backend.moonraker_authorization import moonraker_client_access
 from backend.remote_power_config import RemotePowerConfigError, parse_remote_power_config
 from backend.workflow_events import KaceWorkflowEventParser
-from backend.firmware_workflow import checkpoint_event, parse_checkpoint
+from backend.firmware_workflow import (
+    checkpoint_event, parse_checkpoint, parse_deployment_manifest, configuration_download_available,
+    manifest_download_artifact,
+)
 from backend.bootstrap_events import BootstrapEventParser, MachineProtocolDisplayFilter
 from backend.resources import (
     bundled_path, verify_runtime_resources, ResourceContractError,
     require_release_ready, load_release_contract,
 )
 from backend.app_paths import application_cache_dir
+from backend.klipper_preflight import DockerPreflight
 from backend.image_manifest import ImageManifest, ResolvedImage
-from backend.prebaked_preflight import load_custom_attestation
+from backend.prebaked_preflight import load_custom_attestation, validate_custom_architecture, sha256_file
 import mimetypes
 
 HTTP_TIMEOUT_SECONDS = 30
@@ -174,7 +183,8 @@ class KaceWsgiApp:
                 return [b'Not Found']
 
 class Api:
-    def __init__(self):
+    def __init__(self, *, smoke_mode=False):
+        self._smoke_mode = smoke_mode
         self._ssh = SSHSession()
         self._power_controller = None
         self._power_target = None
@@ -186,9 +196,11 @@ class Api:
         self._power_session = None
         self._power_refresh_gen = 0
         self._power_action_lock = threading.Lock()
+        self._power_off_review = None
         self._ssh_lock = threading.Lock()
         self._ssh_gen = 0
         self._ssh_attempt_gen = 0
+        self._ssh_host_key_challenge = None
         self._bootstrap_lock = threading.Lock()
         self._bootstrap_active = False
         self._bootstrap_workflow_id = None
@@ -199,6 +211,10 @@ class Api:
         self._flash_cancel_event = threading.Event()
         self._flash_lock = threading.Lock()
         self._flash_active = False
+        self._eject_active = False
+        self._flash_operation_id = None
+        self._flash_progress_context = None
+        self._completed_flash = None
         self._drive_snapshots = {}
         # INFO-02 FIX: Timestamp for scan rate-limiting (one scan per 10 seconds max).
         self._last_scan_time = 0.0
@@ -213,22 +229,21 @@ class Api:
         with self._ssh_lock:
             if ssh_generation != self._ssh_gen:
                 return
-
-        workflow_id = event["workflow_id"]
-        event_name = event["event"]
-        with self._bootstrap_lock:
-            expected = self._bootstrap_workflow_id
-            if expected is not None and workflow_id != expected:
-                return
-            if event_name in ("workflow_started", "stage_started"):
-                self._bootstrap_active = True
-                self._bootstrap_workflow_id = workflow_id
-                if event_name == "workflow_started":
-                    self._last_kace_workflow_state = ""
-            elif BootstrapEventParser.is_terminal(event):
-                self._bootstrap_active = False
-                self._bootstrap_workflow_id = None
-                self._bootstrap_recovery = None
+            workflow_id = event["workflow_id"]
+            event_name = event["event"]
+            with self._bootstrap_lock:
+                expected = self._bootstrap_workflow_id
+                if expected is not None and workflow_id != expected:
+                    return
+                if event_name in ("workflow_started", "stage_started"):
+                    self._bootstrap_active = True
+                    self._bootstrap_workflow_id = workflow_id
+                    if event_name == "workflow_started":
+                        self._last_kace_workflow_state = ""
+                elif BootstrapEventParser.is_terminal(event):
+                    self._bootstrap_active = False
+                    self._bootstrap_workflow_id = None
+                    self._bootstrap_recovery = None
 
         if self._window is not None:
             try:
@@ -238,7 +253,7 @@ class Api:
             except Exception as exc:
                 print(f"[KACE] Could not forward bootstrap event: {exc}")
 
-    def _interrupt_bootstrap(self, reason: str) -> bool:
+    def _interrupt_bootstrap(self, reason: str, power_context=None) -> bool:
         """Close an active local projection when SSH ends without a terminal event."""
         with self._bootstrap_lock:
             if not self._bootstrap_active:
@@ -251,33 +266,36 @@ class Api:
             try:
                 self._window.evaluate_js(
                     "window.updateBootstrapInterrupted("
-                    f"{json.dumps(workflow_id)}, {json.dumps(reason)});"
+                    f"{json.dumps(workflow_id)}, {json.dumps(reason)}, {json.dumps(power_context)});"
                 )
             except Exception as exc:
                 print(f"[KACE] Could not forward bootstrap interruption: {exc}")
         return True
 
-    def _suspend_bootstrap_for_ssh_loss(self, reason: str, *, expected: bool) -> bool:
+    def _suspend_bootstrap_for_ssh_loss(self, reason: str, *, expected: bool, power_context=None) -> bool:
         """Preserve a recoverable run when transport ends without failure evidence."""
-        with self._bootstrap_lock:
-            if not self._bootstrap_active:
+        with self._ssh_lock:
+            if power_context is not None and power_context.get("session") != self._ssh_gen:
                 return False
-            workflow_id = self._bootstrap_workflow_id or "pending-bootstrap"
-            self._bootstrap_active = False
-            self._bootstrap_workflow_id = None
-            self._bootstrap_recovery = {
-                "workflow_id": workflow_id,
-                "reason": reason,
-                "expected": bool(expected),
-                "kace_state": self._last_kace_workflow_state,
-            }
+            with self._bootstrap_lock:
+                if not self._bootstrap_active:
+                    return False
+                workflow_id = self._bootstrap_workflow_id or "pending-bootstrap"
+                self._bootstrap_active = False
+                self._bootstrap_workflow_id = None
+                self._bootstrap_recovery = {
+                    "workflow_id": workflow_id,
+                    "reason": reason,
+                    "expected": bool(expected),
+                    "kace_state": self._last_kace_workflow_state,
+                }
 
         if self._window is not None:
             try:
                 self._window.evaluate_js(
                     "window.updateBootstrapDisconnected("
                     f"{json.dumps(workflow_id)}, {json.dumps(reason)}, "
-                    f"{json.dumps(bool(expected))});"
+                    f"{json.dumps(bool(expected))}, {json.dumps(power_context)});"
                 )
             except Exception as exc:
                 print(f"[KACE] Could not forward recoverable SSH loss: {exc}")
@@ -315,17 +333,20 @@ class Api:
         except Exception:
             return False
 
-    def set_device_state(self, state: str, progress: int = 0, message: str = ""):
+    def set_device_state(self, state: str, progress: int = 0, message: str = "", flash_context=None):
         """
         Broadcasting helper to propagate device lifecycle states to the frontend.
         """
         if self._window:
             try:
+                if flash_context is None and state in ("FLASHING", "VERIFYING_IMAGE"):
+                    flash_context = self._flash_progress_context
                 escaped_msg = json.dumps(message)
                 # INFO-01 FIX: JSON-encode state to prevent JS injection if state
                 # ever contains a single-quote character (e.g. from an unexpected code path).
                 escaped_state = json.dumps(state)
-                js_code = f"window.updateDeviceState({escaped_state}, {int(progress)}, {escaped_msg});"
+                context_argument = f", {json.dumps(flash_context)}" if flash_context is not None else ""
+                js_code = f"window.updateDeviceState({escaped_state}, {int(progress)}, {escaped_msg}{context_argument});"
                 self._window.evaluate_js(js_code)
             except Exception as e:
                 print(f"evaluate_js error (non-fatal): {e}", file=sys.stderr)
@@ -334,7 +355,7 @@ class Api:
         """
         Invoked by JS to get a list of safe storage drives.
         """
-        drives = list_drives()
+        drives = [] if self._smoke_mode else list_drives()
         self._drive_snapshots = {int(drive["number"]): dict(drive) for drive in drives}
         return drives
 
@@ -362,26 +383,38 @@ class Api:
         self._flash_cancel_event.set()
         return True
 
-    def eject_drive(self, disk_number: int) -> dict:
-        """Safely removes a previously selected disk after revalidating its identity."""
-        if isinstance(disk_number, bool):
-            return {"success": False, "error": "Invalid disk number."}
+    def eject_drive(self, disk_number: int, operation_id=None) -> dict:
+        """Eject only the disk named by the last provisioned operation's receipt."""
+        with self._flash_lock:
+            if self._flash_active or self._eject_active:
+                return {"success": False, "error": "A flash or eject operation is already running."}
+            receipt = self._completed_flash
+            if (type(disk_number) is not int or not receipt or operation_id != receipt["operation_id"]
+                    or disk_number != receipt["disk_identity"]["number"]):
+                return {"success": False, "error": "Completed flash identity is unavailable."}
+            expected_identity = receipt["disk_identity"]
+            try:
+                current = _normalize_disk_identity(self._drive_snapshots[disk_number])
+            except (KeyError, TypeError, ValueError):
+                return {"success": False, "error": "Refresh the drive list before ejecting."}
+            if any(current[key] != expected_identity[key] for key in EJECT_IDENTITY_FIELDS):
+                return {"success": False, "error": "The flashed disk identity has changed."}
+            self._eject_active = True
         try:
-            disk_number = int(disk_number)
-            expected_identity = _normalize_disk_identity(self._drive_snapshots[disk_number])
-        except (KeyError, TypeError, ValueError):
-            return {
-                "success": False,
-                "error": "Target disk identity is unavailable. Refresh the drive list and try again.",
-            }
-        result = request_safe_eject(disk_number, expected_identity)
-        if result.get("success") is not True:
-            result["error"] = self._sanitize_error(
-                result.get("error") or "Windows could not safely remove the disk."
-            )
-        return result
+            result = request_safe_eject(disk_number, expected_identity)
+            if result.get("success") is True:
+                with self._flash_lock:
+                    self._completed_flash = None
+            else:
+                result["error"] = self._sanitize_error(
+                    result.get("error") or "Windows could not safely remove the disk."
+                )
+            return result
+        finally:
+            with self._flash_lock:
+                self._eject_active = False
 
-    def start_flash(self, drive_id: int, image_path: str, hostname: str, wifi_ssid: str, wifi_password: str, ssh_password: str, dashboard_ui: str, timezone: str = "", pi_model: str = "", os_arch: str = "", ssh_enabled: bool = True, crowsnest: bool = False, username: str = "kace", password_auth: bool = True, drive_identity: dict = None, high_risk_confirmed: bool = False, power_relay: bool = False, power_device: str = "", power_gpio: int | None = None, power_active_low: bool = False, restart_klipper_when_powered: bool = True, image_type: str = ImageType.RASPIOS_VANILLA.value, wifi_security: str = "wpa2", verify_write: bool = True):
+    def start_flash(self, drive_id: int, image_path: str, hostname: str, wifi_ssid: str, wifi_password: str, ssh_password: str, dashboard_ui: str, timezone: str = "", pi_model: str = "", os_arch: str = "", ssh_enabled: bool = True, crowsnest: bool = False, username: str = "kace", password_auth: bool = True, drive_identity: dict = None, high_risk_confirmed: bool = False, power_relay: bool = False, power_device: str = "", power_gpio: int | None = None, power_active_low: bool = False, restart_klipper_when_powered: bool = True, image_type: str = ImageType.RASPIOS_VANILLA.value, wifi_security: str = "wpa2", verify_write: bool = True, operation_id=None, unverified_arch_confirmed: bool = False):
         """
         Triggers the block-flashing and boot config injection process in a background thread.
         """
@@ -438,6 +471,7 @@ class Api:
                 power_active_low=power_active_low,
                 restart_klipper_when_powered=restart_klipper_when_powered,
                 verify_write=verify_write,
+                unverified_arch_confirmed=unverified_arch_confirmed,
                 bootstrap_exists=bootstrap_exists,
                 bootstrap_sha256=bootstrap_sha256,
                 validate_media=True,
@@ -447,7 +481,8 @@ class Api:
                 cache_free_bytes=cache_free_bytes,
             )
         except (OSError, ProvisioningValidationError, ValueError, ResourceContractError) as exc:
-            self.set_device_state("ERROR", 0, f"Provisioning preflight failed: {self._sanitize_error(exc)}")
+            context = {"operation_id": operation_id, "disk_identity": drive_identity}
+            self.set_device_state("ERROR", 0, f"Provisioning preflight failed: {self._sanitize_error(exc)}", context)
             if isinstance(exc, ProvisioningValidationError) and self._window:
                 try:
                     self._window.evaluate_js(
@@ -457,16 +492,22 @@ class Api:
                     pass  # A closed renderer cannot change the rejected operation.
             return False
 
+        if operation_id is not None and (not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id)):
+            self.set_device_state("ERROR", 0, "Invalid flash operation identity.")
+            return False
         with self._flash_lock:
-            if self._flash_active:
-                self.set_device_state("ERROR", 0, "A flash operation is already running.")
+            if self._flash_active or self._eject_active:
+                self.set_device_state("ERROR", 0, "A flash or eject operation is already running.")
                 return False
             self._flash_active = True
+            self._completed_flash = None
+            self._flash_operation_id = operation_id or uuid.uuid4().hex
+            operation_id = self._flash_operation_id
             self._flash_cancel_event.clear()
         try:
             thread = threading.Thread(
                 target=self._flash_worker,
-                args=(drive_id, provisioning, drive_identity),
+                args=(drive_id, provisioning, drive_identity, operation_id),
                 daemon=True
             )
             thread.start()
@@ -729,7 +770,7 @@ class Api:
             "VERIFYING_IMAGE", 0, "Validating pre-baked image services and capabilities..."
         )
         if provisioning.image_type is ImageType.CUSTOM_PREBAKED:
-            return load_custom_attestation(image_path)
+            return load_custom_attestation(image_path, provisioning.os_arch)
         if provisioning.image_type not in {
             ImageType.MAINSAILOS_PREBAKED,
             ImageType.FLUIDD_PREBAKED,
@@ -951,9 +992,24 @@ class Api:
 
     # ── Flash Worker Orchestrator ─────────────────────────────────────────
 
-    def _flash_worker(self, drive_id: int, provisioning: ProvisioningData, drive_identity: dict = None):
+    def _flash_worker(self, drive_id: int, provisioning: ProvisioningData, drive_identity: dict = None, operation_id=None):
+        if operation_id is None:
+            with self._flash_lock:
+                operation_id = uuid.uuid4().hex
+                self._flash_operation_id = operation_id
+        # Keep the accepted destination independent of later UI/list mutations.
+        drive_identity = dict(drive_identity or {})
+        context = {"operation_id": operation_id, "disk_identity": drive_identity}
+
+        def current_operation():
+            if operation_id != self._flash_operation_id:
+                raise ValueError("Flash operation was superseded.")
+            self._check_cancelled()
+
         try:
-            self.set_device_state("FLASHING", 0, "Initializing physical block-writing...")
+            current_operation()
+            self._flash_progress_context = context
+            self.set_device_state("FLASHING", 0, "Initializing physical block-writing...", context)
 
             # Stage 1: Resolve image path (download/cache/verify)
             image_path = provisioning.image_path
@@ -976,14 +1032,19 @@ class Api:
             if provisioning.image_type.is_prebaked:
                 self._preflight_prebaked_image(image_path, provisioning)
                 self._check_cancelled()
+            if provisioning.image_type.is_custom:
+                validate_custom_architecture(resolved_image.sha256, provisioning.os_arch,
+                                             provisioning.unverified_arch_confirmed)
 
             # Stage 2: Flash image to drive
-            self.set_device_state("FLASHING", 0, "Writing blocks to SD card...")
+            current_operation()
+            self.set_device_state("FLASHING", 0, "Writing blocks to SD card...", context)
 
             def progress_callback(status, percent, message):
-                self.set_device_state("FLASHING", percent, message)
+                if operation_id == self._flash_operation_id:
+                    self.set_device_state("FLASHING", percent, message, context)
 
-            success, err_msg = flash_drive(
+            success, write_result = flash_drive(
                 drive_id,
                 image_path,
                 progress_callback,
@@ -991,13 +1052,22 @@ class Api:
                 provisioning.verify_write,
                 expected_image_sha256=resolved_image.sha256,
                 expected_image_size=resolved_image.size_bytes,
+                operation_id=operation_id,
             )
+            current_operation()
             if not success:
-                self.set_device_state("ERROR", 0, f"Flashing failed: {err_msg}")
+                self.set_device_state("ERROR", 0, f"Flashing failed: {write_result}", context)
                 return
 
+            readback = validate_readback_evidence(
+                write_result, operation_id=operation_id, drive_identity=drive_identity,
+                image_sha256=resolved_image.sha256, image_size=resolved_image.size_bytes,
+                verify_write=provisioning.verify_write,
+            )
+            current_operation()
+
             # Stage 3: Inject boot configuration files
-            self.set_device_state("FLASHING", 95, "Injecting system configuration files...")
+            self.set_device_state("FLASHING", 95, "Injecting system configuration files...", context)
             inject_success = inject_config(
                 drive_id,
                 provisioning.hostname,
@@ -1022,20 +1092,28 @@ class Api:
                 drive_identity=drive_identity,
             )
 
+            current_operation()
             if inject_success:
-                self.set_device_state("FLASHED", 100, "SD Card successfully flashed and provisioned!")
+                with self._flash_lock:
+                    current_operation()
+                    self._completed_flash = readback
+                self.set_device_state("FLASHED", 100, "SD Card successfully flashed and provisioned!", readback)
             else:
-                self.set_device_state("ERROR", 95, "Error injecting boot configurations to FAT32 partition.")
+                self.set_device_state("ERROR", 95, "Error injecting boot configurations to FAT32 partition.", context)
 
         except Exception as e:
             print(f"Flash worker exception: {e}", file=sys.stderr)
+            if operation_id != self._flash_operation_id:
+                return
             if self._flash_cancel_event.is_set():
-                self.set_device_state("ERROR", 0, "Flashing cancelled by user.")
+                self.set_device_state("ERROR", 0, "Flashing cancelled by user.", context)
             else:
-                self.set_device_state("ERROR", 0, f"Exception occurred: {self._sanitize_error(e)}")
+                self.set_device_state("ERROR", 0, f"Exception occurred: {self._sanitize_error(e)}", context)
         finally:
             with self._flash_lock:
-                self._flash_active = False
+                if operation_id == self._flash_operation_id:
+                    self._flash_progress_context = None
+                    self._flash_active = False
 
     def scan_network(self):
         """
@@ -1082,6 +1160,7 @@ class Api:
                 candidate.close()
                 return {"status": "superseded"}
             with self._power_lock:
+                previous_power_context = self._power_context
                 host = ip.strip().casefold()
                 if power_selection is not None and (
                     type(power_selection) is not int
@@ -1095,6 +1174,20 @@ class Api:
                 self._invalidate_power_locked()
             self._ssh_attempt_gen += 1
             attempt_gen = self._ssh_attempt_gen
+            challenge = self._ssh_host_key_challenge
+            self._ssh_host_key_challenge = None
+            if (challenge and challenge["approved"] and challenge["attempt"] == attempt_gen - 1
+                    and challenge["host"] == host and challenge["selection"] == self._power_selection
+                    and time.monotonic() < challenge["expires"]):
+                candidate.approved_host_key = challenge["identity"]
+                def approval_current():
+                    with self._ssh_lock:
+                        with self._power_lock:
+                            return (attempt_gen == self._ssh_attempt_gen
+                                    and challenge["selection"] == self._power_selection
+                                    and host == self._power_host
+                                    and time.monotonic() < challenge["expires"])
+                candidate.approval_current = approval_current
 
         connection_error_state = "SSH_DISCONNECTED" if _reconnect_attempt is not None else "ERROR"
         self.set_device_state("CONNECTING", 50, f"Establishing SSH connection to {ip}...")
@@ -1102,6 +1195,26 @@ class Api:
         import paramiko
         try:
             success = candidate.connect(ip, username, password)
+        except UnknownHostKey as unknown:
+            candidate.close()
+            with self._ssh_lock:
+                if attempt_gen != self._ssh_attempt_gen:
+                    return {"status": "superseded"}
+                with self._power_lock:
+                    if host != self._power_host:
+                        return {"status": "superseded"}
+                    selection = self._power_selection
+                if _reconnect_attempt is not None:
+                    return {"status": "host_key_confirmation_required"}
+                token = secrets.token_urlsafe(32)
+                self._ssh_host_key_challenge = {
+                    "token": token, "attempt": attempt_gen, "host": host,
+                    "selection": selection, "expires": time.monotonic() + 300,
+                    "identity": (unknown.hostname, unknown.key_type, unknown.key_base64),
+                    "approved": False,
+                }
+            return {"status": "host_key_confirmation_required", "token": token,
+                    "host": host, "algorithm": unknown.key_type, "fingerprint": unknown.fingerprint}
         except paramiko.BadHostKeyException as host_key_err:
             candidate.close()
             with self._ssh_lock:
@@ -1137,6 +1250,9 @@ class Api:
                 else:
                     superseded = False
                     previous_session = self._ssh
+                    self._interrupt_bootstrap(
+                        "SSH session was replaced before bootstrap completed.", previous_power_context,
+                    )
                     self._ssh = candidate
                     self._ssh_gen += 1
                     current_gen = self._ssh_gen
@@ -1151,7 +1267,6 @@ class Api:
                 candidate.close()
                 return {"status": "failed", "message": "Connection superseded by a newer attempt."}
 
-            self._interrupt_bootstrap("SSH session was replaced before bootstrap completed.")
             previous_session.close()
 
             # Reachability (including an open Moonraker port) is not evidence
@@ -1185,7 +1300,7 @@ class Api:
                 with self._ssh_lock:
                     if current_gen != self._ssh_gen or self._window is None:
                         return
-                self._last_kace_workflow_state = str(event.get("state") or "")
+                    self._last_kace_workflow_state = str(event.get("state") or "")
                 try:
                     self._window.evaluate_js(
                         f"window.updateKaceWorkflowEvent({json.dumps(event)}, {current_gen});"
@@ -1205,13 +1320,19 @@ class Api:
             bootstrap_parser = BootstrapEventParser(forward_bootstrap_event)
             
             def flush_write_buffer():
-                with buffer_lock:
-                    if write_buffer:
+                with self._ssh_lock:
+                    with buffer_lock:
+                        if current_gen != self._ssh_gen or candidate is not self._ssh:
+                            write_buffer.clear()
+                            if flush_timer[0] is not None:
+                                flush_timer[0].cancel()
+                            flush_timer[0] = None
+                            return
+                        if not write_buffer:
+                            return
                         combined = ''.join(write_buffer)
                         write_buffer.clear()
-                    else:
-                        return
-                    flush_timer[0] = None
+                        flush_timer[0] = None
                 escaped = json.dumps(combined)
                 self._window.evaluate_js(
                     f"window.writeTerminalData({escaped}, {json.dumps(power_context)});"
@@ -1250,6 +1371,14 @@ class Api:
                     flush_write_buffer()
                 
             def on_close():
+                with self._ssh_lock:
+                    if current_gen != self._ssh_gen or candidate is not self._ssh:
+                        with buffer_lock:
+                            write_buffer.clear()
+                            if flush_timer[0] is not None:
+                                flush_timer[0].cancel()
+                            flush_timer[0] = None
+                        return
                 # Flush any remaining buffered data before closing
                 visible_tail = protocol_display_filter.flush()
                 if visible_tail:
@@ -1258,6 +1387,14 @@ class Api:
                 flush_write_buffer()
                 with self._ssh_lock:
                     if current_gen != self._ssh_gen:
+                        return
+                    # A shell EOF does not imply that the authenticated SSH
+                    # transport (and its SFTP/power authority) was lost.
+                    if self._ssh_session_is_active(candidate):
+                        if self._window is not None:
+                            self._window.evaluate_js(
+                                f"window.updateTerminalClosed({current_gen});"
+                            )
                         return
                     with self._power_lock:
                         if self._power_context == power_context:
@@ -1281,15 +1418,19 @@ class Api:
                 suspended = self._suspend_bootstrap_for_ssh_loss(
                     disconnect_message,
                     expected=expected,
+                    power_context=power_context,
                 )
-                if suspended:
-                    self.set_device_state(
-                        "BOOTSTRAP_RECOVERABLE",
-                        0,
-                        disconnect_message,
-                    )
-                else:
-                    self.set_device_state("SSH_DISCONNECTED", 0, disconnect_message)
+                with self._ssh_lock:
+                    if current_gen != self._ssh_gen or candidate is not self._ssh:
+                        return
+                    if suspended:
+                        self.set_device_state(
+                            "BOOTSTRAP_RECOVERABLE",
+                            0,
+                            disconnect_message,
+                        )
+                    else:
+                        self.set_device_state("SSH_DISCONNECTED", 0, disconnect_message)
                 if not self._ssh_session_is_active(candidate):
                     threading.Thread(
                         target=self._recover_ssh,
@@ -1297,7 +1438,10 @@ class Api:
                         daemon=True,
                     ).start()
                 
-            candidate.run_command_stream("bash", on_data, on_close, cols=cols, rows=rows)
+            # Opt this authenticated Studio shell into KACE's existing read-only
+            # event stream. SSH environment requests depend on server AcceptEnv;
+            # a process-local env prefix also covers manual `kace` invocations.
+            candidate.run_command_stream("env KACE_MACHINE_OUTPUT=1 bash", on_data, on_close, cols=cols, rows=rows)
             return {"status": "success", "power_config": remote_power, "generation": current_gen}
         else:
             candidate.close()
@@ -1335,30 +1479,180 @@ class Api:
             return {"ok": False, "detail": "A client IP must be explicitly approved"}
         return self._moonraker_access(power_context, approved_ip)
 
-    def start_bootstrap(self, dashboard_ui: str) -> dict:
+    def start_kace_configuration(self, workflow_id, sequence, generation, power_context=None):
+        """Prepare a separate approved configuration; never overwrite installation state."""
+        return self._installed_kace_operation(workflow_id, sequence, generation, power_context, configuration=True)
+
+    def inspect_kace_configurations(self, workflow_id, sequence, generation, power_context=None):
+        """Explicit read-only discovery after reopening Studio; never resume on reconnect."""
+        from backend.kace_configuration import discover_configuration_operations
+        try:
+            with self._ssh_lock:
+                session = self._ssh
+                if type(generation) is not int or generation != self._ssh_gen:
+                    raise ValueError("SSH session changed.")
+            def authorize():
+                with self._ssh_lock:
+                    if session is not self._ssh or generation != self._ssh_gen:
+                        raise ValueError("SSH session changed.")
+                    with self._power_lock:
+                        self._require_power_context_locked(power_context)
+            authorize()
+            raw = session.read_text_file("kace/firmware-workflow.json")
+            checkpoint = parse_checkpoint(raw)
+            if (checkpoint is None or checkpoint["state"] != "COMPLETE"
+                    or checkpoint["workflow_id"] != workflow_id or type(sequence) is not int
+                    or checkpoint["sequence"] != sequence):
+                raise ValueError("Installation identity changed or is unavailable.")
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            inventory = discover_configuration_operations(session, digest, authorize=authorize)
+            current = session.read_text_file("kace/firmware-workflow.json")
+            if not isinstance(current, str) or hashlib.sha256(current.encode("utf-8")).hexdigest() != digest:
+                raise ValueError("Installation identity changed during discovery.")
+            authorize()
+            return {"status": "ok", **inventory, "checkpoint_sha256": digest,
+                    "power_context": dict(power_context), "generation": generation}
+        except Exception as exc:
+            return {"status": "failed", "message": self._sanitize_error(exc)}
+
+    def resume_kace_configuration(self, operation_id, workflow_id, sequence, generation, power_context=None, result_sha256=None):
+        """Explicitly resume the same configuration, never the old installation."""
+        if not isinstance(operation_id, str) or not re.fullmatch(r'[0-9a-f]{32}', operation_id):
+            return {"status": "failed", "message": "Invalid configuration identity."}
+        if result_sha256 is not None and (not isinstance(result_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', result_sha256)):
+            return {"status": "failed", "message": "Invalid configuration result identity."}
+        return self._installed_kace_operation(workflow_id, sequence, generation, power_context,
+                                              configuration=operation_id, result_sha256=result_sha256)
+
+    def resume_kace_installation(self, workflow_id, sequence, generation, power_context=None):
+        """Explicitly resume one validated pending flow with PC preflight."""
+        return self._installed_kace_operation(workflow_id, sequence, generation, power_context)
+
+    def _installed_kace_operation(self, workflow_id, sequence, generation, power_context=None, configuration=False, result_sha256=None):
+        if (not isinstance(workflow_id, str) or type(sequence) is not int or sequence < 0
+                or type(generation) is not int or power_context is None):
+            return {"status": "failed", "message": "Invalid recovery context."}
+        with self._ssh_lock:
+            session = self._ssh
+            if generation != self._ssh_gen:
+                return {"status": "failed", "message": "SSH session changed."}
+            with self._power_lock:
+                try:
+                    self._require_power_context_locked(power_context)
+                except PowerControllerError:
+                    return {"status": "failed", "message": "SSH session changed."}
+        if not session.resume_terminal_available():
+            return {"status": "failed", "code": "RESUME_RECONNECT_REQUIRED",
+                    "message": "Reconnect SSH before resuming; this terminal has already received input."}
+        try:
+            raw = session.read_text_file("kace/firmware-workflow.json")
+        except Exception as exc:
+            return {"status": "failed", "message": "Pending installation could not be read: " + self._sanitize_error(exc)}
+        checkpoint = parse_checkpoint(raw)
+        if (checkpoint is None or (checkpoint["state"] != "COMPLETE" if configuration else checkpoint["state"] == "COMPLETE")
+                or checkpoint["workflow_id"] != workflow_id or checkpoint["sequence"] != sequence):
+            return {"status": "failed", "message": "Pending installation changed or is unavailable. Refresh its saved state."}
+        recovery = {"session": session, "generation": generation,
+                    "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                    "configuration_id": (uuid.uuid4().hex if configuration is True else configuration) or None}
+        if isinstance(configuration, str):
+            from backend.kace_configuration import parse_configuration_result
+            try:
+                raw_result = session.read_text_file(f"kace/configuration-operations/{configuration}/result.json")
+                if result_sha256 is not None and (not isinstance(raw_result, str)
+                        or hashlib.sha256(raw_result.encode("utf-8")).hexdigest() != result_sha256):
+                    raise ValueError("Configuration receipt changed since selection. Discover its saved state again.")
+                result = parse_configuration_result(raw_result, configuration, recovery["sha256"])
+                if result is None:
+                    raise ValueError("Configuration is not a validated pending operation.")
+                if result["state"] == "COMPLETE":
+                    current = session.read_text_file("kace/firmware-workflow.json")
+                    if hashlib.sha256(current.encode("utf-8")).hexdigest() != recovery["sha256"]:
+                        raise ValueError("Installation identity changed while reading configuration evidence.")
+                    with self._ssh_lock:
+                        if session is not self._ssh or generation != self._ssh_gen:
+                            raise ValueError("SSH session changed.")
+                        with self._power_lock:
+                            self._require_power_context_locked(power_context)
+                    return {"status": "complete", "operation_id": configuration, "result": result}
+                recovery["result_sha256"] = hashlib.sha256(raw_result.encode("utf-8")).hexdigest()
+            except Exception as exc:
+                return {"status": "failed", "message": self._sanitize_error(exc)}
+        return self._start_kace_workflow("mainsail", power_context, recovery)
+
+    def start_bootstrap(self, dashboard_ui: str, power_context=None) -> dict:
         """Start exactly one guarded bootstrap command on the active SSH PTY."""
+        return self._start_kace_workflow(dashboard_ui, power_context)
+
+    def _start_kace_workflow(self, dashboard_ui, power_context=None, recovery=None):
         if dashboard_ui not in {"mainsail", "fluidd", "both"}:
             return {"status": "failed", "message": "Invalid dashboard selection."}
+        with self._ssh_lock:
+            session, generation = self._ssh, self._ssh_gen
+            with self._power_lock:
+                if power_context is not None:
+                    try:
+                        self._require_power_context_locked(power_context)
+                    except PowerControllerError:
+                        return {"status": "failed", "message": "SSH session changed. Retry on the selected host."}
+                    power_context = dict(power_context)
         try:
             require_release_ready()
-            bootstrap_sha = load_release_contract()["kace"]["bootstrap_sha256"]
+            contract = load_release_contract()["kace"]
+            bootstrap_sha = contract["bootstrap_sha256"]
+            runtime_commit = contract.get("candidate_ref")
+            if recovery and (not isinstance(runtime_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", runtime_commit)):
+                raise ResourceContractError("Runtime commit is invalid")
             if not re.fullmatch(r"[0-9a-f]{64}", bootstrap_sha):
                 raise ResourceContractError("Bootstrap digest is invalid")
         except (ResourceContractError, KeyError, TypeError) as exc:
             return {"status": "failed", "message": str(exc)}
 
+        if recovery and (session is not recovery["session"] or generation != recovery["generation"]):
+            return {"status": "failed", "message": "SSH session changed."}
         workflow_id = f"bootstrap-{uuid.uuid4().hex}"
-        with self._bootstrap_lock:
-            if self._bootstrap_active:
-                return {
-                    "status": "busy",
-                    "message": "A bootstrap workflow is already active.",
-                    "workflow_id": self._bootstrap_workflow_id,
-                }
-            self._bootstrap_active = True
-            self._bootstrap_workflow_id = workflow_id
-            self._bootstrap_recovery = None
-            self._last_kace_workflow_state = ""
+        with self._ssh_lock:
+            if session is not self._ssh or generation != self._ssh_gen:
+                return {"status": "failed", "message": "SSH session changed. Retry on the selected host."}
+            with self._bootstrap_lock:
+                if self._bootstrap_active:
+                    return {"status": "busy", "message": "A bootstrap workflow is already active.",
+                            "workflow_id": self._bootstrap_workflow_id}
+                if not session.resume_terminal_available():
+                    return {"status": "failed", "code": "RESUME_RECONNECT_REQUIRED",
+                            "message": "Reconnect SSH before launching KACE. The terminal is closed or has received input."}
+                preflight_generation = session.stop_preflight()
+                self._bootstrap_active = True
+                self._bootstrap_workflow_id = workflow_id
+                self._bootstrap_recovery = None
+                self._last_kace_workflow_state = ""
+
+        env_path = None
+
+        def release_start():
+            if env_path is not None:
+                session.stop_preflight(env_path)
+            with self._bootstrap_lock:
+                if self._bootstrap_workflow_id == workflow_id:
+                    self._bootstrap_active = False
+                    self._bootstrap_workflow_id = None
+
+        try:
+            self.set_device_state("BOOTSTRAPPING", 0, "Preparing Klipper validation on this PC. Keep Studio connected.")
+            validator = DockerPreflight()
+            validator.prepare()
+            with self._ssh_lock:
+                if session is not self._ssh or generation != self._ssh_gen:
+                    raise RuntimeError("SSH session changed. Retry on the selected host.")
+                with self._bootstrap_lock:
+                    if self._bootstrap_workflow_id != workflow_id:
+                        raise RuntimeError("Bootstrap preparation was interrupted. Retry on the selected host.")
+            env_path = session.start_preflight(validator, generation=preflight_generation)
+            if not isinstance(env_path, str) or not re.fullmatch(r"/tmp/kace-studio-preflight-[A-Za-z0-9_-]+\.env", env_path):
+                raise RuntimeError("Invalid private preflight environment path.")
+        except Exception as exc:
+            release_start()
+            return {"status": "failed", "message": "PC preflight unavailable: " + self._sanitize_error(exc)}
 
         missing_event = {
             "protocol": "kace-bootstrap/v1",
@@ -1376,6 +1670,9 @@ class Api:
         mismatch_marker = "=== KACE_BOOTSTRAP_EVENT: " + json.dumps(
             {**missing_event, "code": "BOOTSTRAP_CONTRACT_MISMATCH"}, separators=(',', ':'),
         ) + " ==="
+        env_marker = "=== KACE_BOOTSTRAP_EVENT: " + json.dumps(
+            {**missing_event, "code": "PREFLIGHT_CONTEXT_UNAVAILABLE"}, separators=(',', ':'),
+        ) + " ==="
 
         def verified_launch(path):
             return (
@@ -1385,21 +1682,62 @@ class Api:
             )
 
         command = (
-            f"KACE_STUDIO_LAUNCH=1; if [ -f /boot/firmware/bootstrap.sh ]; then "
+            f"KACE_STUDIO_LAUNCH=1; ( set +x; if . {shlex.quote(env_path)} && rm -f -- {shlex.quote(env_path)}; then "
+            "if [ -f /boot/firmware/bootstrap.sh ]; then "
             + verified_launch("/boot/firmware/bootstrap.sh")
             + "elif [ -f /boot/bootstrap.sh ]; then "
             + verified_launch("/boot/bootstrap.sh")
-            + f"else printf '%s\\n' '{missing_marker}'; fi\n"
+            + f"else printf '%s\\n' '{missing_marker}'; fi; else printf '%s\\n' '{env_marker}'; fi; )\n"
         )
 
-        self.set_device_state("BOOTSTRAPPING", 0, "Starting KACE bootstrap.")
-        if not self._ssh.send_input(command):
+        if recovery:
+            from backend.kace_resume import resume_command
+            try:
+                current = session.read_text_file("kace/firmware-workflow.json")
+                if (not isinstance(current, str)
+                        or hashlib.sha256(current.encode("utf-8")).hexdigest() != recovery["sha256"]):
+                    raise RuntimeError("Pending installation changed during validation preparation.")
+                if recovery.get("configuration_id"):
+                    from backend.kace_configuration import configuration_command
+                    command = configuration_command(env_path, runtime_commit, recovery["sha256"], workflow_id,
+                                                    recovery["configuration_id"], recovery.get("result_sha256"))
+                else:
+                    command = resume_command(env_path, runtime_commit, recovery["sha256"], workflow_id)
+            except Exception as exc:
+                release_start()
+                return {"status": "failed", "message": self._sanitize_error(exc)}
+
+        # Reserve and send against the captured session while replacement and
+        # disconnection are excluded. Preflight may have yielded to either.
+        with self._ssh_lock:
+            if session is not self._ssh or generation != self._ssh_gen:
+                release_start()
+                return {"status": "failed", "message": "SSH session changed. Retry on the selected host."}
+            with self._power_lock:
+                if power_context is not None:
+                    try:
+                        self._require_power_context_locked(power_context)
+                    except PowerControllerError:
+                        release_start()
+                        return {"status": "failed", "message": "SSH session changed. Retry on the selected host."}
             with self._bootstrap_lock:
-                self._bootstrap_active = False
-                self._bootstrap_workflow_id = None
-            self.set_device_state("SSH_READY", 100, "Bootstrap could not be sent to SSH.")
-            return {"status": "failed", "message": "SSH terminal is not ready."}
-        return {"status": "started", "workflow_id": workflow_id}
+                interrupted = self._bootstrap_workflow_id != workflow_id or not self._bootstrap_active
+            if interrupted:
+                release_start()
+                return {"status": "failed", "message": "Bootstrap preparation was interrupted."}
+            self.set_device_state("BOOTSTRAPPING", 0, "Preparing a new KACE configuration." if recovery and recovery.get("configuration_id") else "Resuming KACE installation." if recovery else "Starting KACE bootstrap.")
+            try:
+                sent = session.send_resume_command(command)
+            except Exception:
+                release_start()
+                raise
+            if not sent:
+                release_start()
+                self.set_device_state("SSH_READY", 100, "Bootstrap could not be sent to SSH.")
+                return {"status": "failed", "code": "RESUME_RECONNECT_REQUIRED",
+                        "message": "Reconnect SSH before launching KACE. The terminal changed or received input."}
+        return {"status": "started", "workflow_id": workflow_id,
+                **({"operation_id": recovery["configuration_id"]} if recovery and recovery.get("configuration_id") else {})}
 
     def send_ssh_input(self, data: str):
         """
@@ -1413,6 +1751,25 @@ class Api:
         """
         self._ssh.resize_pty(cols, rows)
 
+    def respond_ssh_host_key(self, token, accept):
+        """Approve one displayed identity for the same next login attempt."""
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token) or type(accept) is not bool:
+            return False
+        with self._ssh_lock:
+            challenge = self._ssh_host_key_challenge
+            if not challenge or not secrets.compare_digest(token, challenge["token"]):
+                return False
+            with self._power_lock:
+                current = (challenge["attempt"] == self._ssh_attempt_gen
+                           and challenge["selection"] == self._power_selection
+                           and challenge["host"] == self._power_host
+                           and time.monotonic() < challenge["expires"])
+            if not current or not accept or challenge["approved"]:
+                self._ssh_host_key_challenge = None
+                return False
+            challenge["approved"] = True
+            return True
+
     def disconnect_ssh(self, power_selection=None):
         """
         Closes current SSH session.
@@ -1421,12 +1778,16 @@ class Api:
             with self._power_lock:
                 if power_selection is not None and power_selection != self._power_selection:
                     return False
+                previous_power_context = self._power_context
                 self._invalidate_power_locked()
             previous_session = self._ssh
+            self._interrupt_bootstrap(
+                "SSH session was closed before bootstrap completed.", previous_power_context,
+            )
             self._ssh = SSHSession()
             self._ssh_attempt_gen += 1
+            self._ssh_host_key_challenge = None
             self._ssh_gen += 1
-        self._interrupt_bootstrap("SSH session was closed before bootstrap completed.")
         previous_session.close()
         return True
 
@@ -1476,16 +1837,198 @@ class Api:
         with self._ssh_lock:
             if session is not self._ssh or selected_generation != self._ssh_gen:
                 return False
-        return session.download_file(remote_path, chosen_path)
+        def publish(temporary, destination):
+            with self._ssh_lock:
+                if (session is not self._ssh or selected_generation != self._ssh_gen
+                        or not session.is_connected()):
+                    return False
+                os.replace(temporary, destination)
+                return True
 
-    def _recover_ssh(self, ip, username, password, cols, rows, selection, attempt):
-        """Bounded reconnect using session-only credentials and normal host-key checks."""
-        for delay in (2, 4, 8):
-            time.sleep(delay)
+        return session.download_file(remote_path, chosen_path, publish=publish)
+
+    def _firmware_download_artifact(self, session, workflow_id, sequence):
+        status, raw = session.read_text_file_result("kace/firmware-workflow.json")
+        if status == "absent":
+            manifest = parse_deployment_manifest(session.read_text_file("kace/deployment-manifest.json"))
+            if manifest and manifest["workflow_id"] == workflow_id and manifest["sequence"] == sequence:
+                return manifest_download_artifact(manifest)
+            return None
+        checkpoint = parse_checkpoint(raw) if status == "ok" else None
+        if (checkpoint and checkpoint["workflow_id"] == workflow_id and checkpoint["sequence"] == sequence
+                and checkpoint["state"] in {"ARTIFACT_READY", "AWAITING_FLASH", "VERIFYING_MCU"}):
+            return checkpoint["artifact"]
+        return None
+
+    def download_kace_firmware(self, workflow_id, sequence, generation, expected_path):
+        """Publish only the final bytes selected by the current KACE workflow."""
+        if not self._window or not isinstance(workflow_id, str) or type(sequence) is not int:
+            return False
+        with self._ssh_lock:
+            session = self._ssh
+            if type(generation) is not int or generation != self._ssh_gen or not session.is_connected():
+                return False
+
+        def current_session():
+            return generation == self._ssh_gen and session is self._ssh and session.is_connected()
+
+        try:
+            artifact = self._firmware_download_artifact(session, workflow_id, sequence)
+            if not artifact or artifact["path"] != expected_path:
+                return False
+            filename = artifact["final_filename"]
+            if (filename != PureWindowsPath(filename).name or filename in {".", ".."}
+                    or re.search(r'[<>:"/\\|?*\x00-\x1f]', filename)
+                    or filename.rstrip(". ") != filename or PureWindowsPath(filename).is_reserved()):
+                return False
+            chosen = self._window.create_file_dialog(webview.SAVE_DIALOG, save_filename=filename)
+            if isinstance(chosen, (list, tuple)):
+                chosen = chosen[0] if chosen else None
+            if not chosen or os.path.basename(chosen) != filename:
+                return False
+            with self._ssh_lock:
+                if not current_session():
+                    return False
+
+            def publish(temporary, destination):
+                staged = Path(temporary)
+                if (staged.stat().st_size != artifact["size_bytes"]
+                        or sha256_file(staged) != artifact["sha256"].lower()
+                        or self._firmware_download_artifact(session, workflow_id, sequence) != artifact):
+                    return False
+                with self._ssh_lock:
+                    if not current_session():
+                        return False
+                    os.replace(temporary, destination)
+                    return True
+
+            return session.download_file(artifact["path"], chosen, publish=publish)
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def _configuration_download_snapshot(self, session, workflow_id, sequence):
+        checkpoint = parse_checkpoint(session.read_text_file("kace/firmware-workflow.json"))
+        if (checkpoint is None or checkpoint["workflow_id"] != workflow_id
+                or checkpoint["sequence"] != sequence or not configuration_download_available(checkpoint)):
+            raise ValueError("Configuration workflow changed")
+        names = ["printer.cfg"]
+        # Presence alone must never export a stale macros.cfg from another run.
+        if checkpoint["wizard_data"].get("macros_generated") is True:
+            names.append("macros.cfg")
+        files = {}
+        for name in names:
+            status, text = session.read_text_file_result("kace/" + name, max_bytes=1024 * 1024)
+            if status != "ok" or not isinstance(text, str) or not text.strip():
+                raise OSError("Generated configuration file unavailable")
+            files[name] = text.encode("utf-8")
+        return checkpoint["integrity_sha256"], files
+
+    def download_kace_configuration(self, workflow_id, sequence, generation):
+        """Export current generated files only; never apply or activate them."""
+        if not self._window or not isinstance(workflow_id, str) or type(sequence) is not int:
+            return {"status": "cancelled"}
+        with self._ssh_lock:
+            session, selected_generation = self._ssh, self._ssh_gen
+            if type(generation) is not int or generation != selected_generation or not session.is_connected():
+                return {"status": "error", "code": "configurationDownloadChanged"}
+        temporary = None
+        try:
+            snapshot = self._configuration_download_snapshot(session, workflow_id, sequence)
+            chosen = self._window.create_file_dialog(webview.SAVE_DIALOG, save_filename="kace-configuration.zip")
+            if not chosen:
+                return {"status": "cancelled"}
+            if isinstance(chosen, (list, tuple)):
+                chosen = chosen[0] if chosen else None
+            if not chosen:
+                return {"status": "cancelled"}
+            with self._ssh_lock:
+                if session is not self._ssh or selected_generation != self._ssh_gen:
+                    return {"status": "error", "code": "configurationDownloadChanged"}
+            # The native dialog can remain open across regeneration/reconnection.
+            # Do not publish a mixture of files from different questionnaire runs.
+            if self._configuration_download_snapshot(session, workflow_id, sequence) != snapshot:
+                return {"status": "error", "code": "configurationDownloadChanged"}
+            chosen = os.path.abspath(chosen)
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(chosen), prefix=".kace-config-", delete=False) as target:
+                temporary = target.name
+            with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for name, content in snapshot[1].items():
+                    archive.writestr(name, content)
+            with open(temporary, "r+b") as target:
+                os.fsync(target.fileno())
+            with self._ssh_lock:
+                if session is not self._ssh or selected_generation != self._ssh_gen or not session.is_connected():
+                    return {"status": "error", "code": "configurationDownloadChanged"}
+                os.replace(temporary, chosen)
+                temporary = None
+            return {"status": "success"}
+        except ValueError:
+            return {"status": "error", "code": "configurationDownloadChanged"}
+        except Exception:
+            return {"status": "error", "code": "configurationDownloadFailed"}
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+
+    def _wait_ssh_recovery(self, seconds, attempt):
+        """Wait in short slices so a disconnect/new selection cancels promptly."""
+        remaining = seconds
+        while remaining > 0:
+            with self._ssh_lock:
+                if attempt != self._ssh_attempt_gen:
+                    return False
+            interval = min(0.25, remaining)
+            time.sleep(interval)
+            remaining -= interval
+        with self._ssh_lock:
+            return attempt == self._ssh_attempt_gen
+
+    def _observe_recovered_installation(self, result, selection, attempt, checkpoint):
+        """Observe KACE's existing verifier; never start or advance installation."""
+        initial = checkpoint.get("checkpoint", {}) if checkpoint else {}
+        if initial.get("state") != "DEPLOYING" or initial.get("last_error"):
+            return
+        latest = checkpoint
+        deadline = time.monotonic() + 45
+        for _ in range(15):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not self._wait_ssh_recovery(min(3, remaining), attempt):
+                return
+            if time.monotonic() >= deadline:
+                break
+            observed = self.get_firmware_workflow_checkpoint()
             with self._ssh_lock:
                 if attempt != self._ssh_attempt_gen:
                     return
-            self.set_device_state("CONNECTING", 0, "Reconectando con la Pi para consultar la instalación…")
+            if not observed or observed.get("generation") != result["generation"]:
+                continue
+            candidate = observed.get("checkpoint", {})
+            if candidate.get("workflow_id") != initial.get("workflow_id"):
+                return
+            if candidate.get("sequence", 0) <= latest["checkpoint"].get("sequence", 0):
+                continue
+            latest = observed
+            if candidate.get("state") != "DEPLOYING" or candidate.get("last_error"):
+                break
+        with self._ssh_lock:
+            if attempt != self._ssh_attempt_gen:
+                return
+        if self._window is not None:
+            self._window.evaluate_js(
+                f"window.finishSshRecovery({result['generation']}, {selection}, {json.dumps(latest)});"
+            )
+
+    def _recover_ssh(self, ip, username, password, cols, rows, selection, attempt):
+        """Bounded reconnect using session-only credentials and normal host-key checks."""
+        for delay in (2, 10, 20):
+            if not self._wait_ssh_recovery(delay, attempt):
+                return
+            self.set_device_state("CONNECTING", 0, "sshRecoveryTrying")
             result = self.connect_ssh(
                 ip, username, password, cols, rows, selection, _reconnect_attempt=attempt,
             )
@@ -1499,13 +2042,16 @@ class Api:
                     if attempt != self._ssh_attempt_gen:
                         return
                 if self._window is not None:
+                    waiting = bool(checkpoint and checkpoint.get("checkpoint", {}).get("state") == "DEPLOYING"
+                                   and not checkpoint["checkpoint"].get("last_error"))
                     self._window.evaluate_js(
-                        f"window.restoreSshAfterReconnect({json.dumps(result)}, {selection}, {json.dumps(checkpoint)});"
+                        f"window.restoreSshAfterReconnect({json.dumps(result)}, {selection}, {json.dumps(checkpoint)}, {json.dumps(waiting)});"
                     )
+                self._observe_recovered_installation(result, selection, attempt, checkpoint)
                 return
-            if result.get("status") in {"host_key_mismatch", "superseded"}:
+            if result.get("status") in {"host_key_mismatch", "host_key_confirmation_required", "superseded"}:
                 break
-        self.set_device_state("DISCOVERED", 0, "No se pudo reconectar automáticamente. Volvé a iniciar sesión para consultar el progreso guardado.")
+        self.set_device_state("DISCOVERED", 0, "sshRecoveryFailed")
 
     def get_firmware_deployment_manifest(self):
         """Return KACE's non-secret firmware manifest for reconnect recovery."""
@@ -1515,18 +2061,11 @@ class Api:
         with self._ssh_lock:
             if session is not self._ssh or generation != self._ssh_gen:
                 return None
-        if not raw:
+        manifest = parse_deployment_manifest(raw)
+        if manifest is None:
             return None
-        try:
-            manifest = json.loads(raw)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return None
-        if not isinstance(manifest, dict) or manifest.get("schema") != 1:
-            return None
-        deployment = manifest.get("deployment")
-        if not isinstance(deployment, dict):
-            return None
-        return {**manifest, "generation": generation}
+        return {**manifest, "generation": generation,
+                "download_available": manifest_download_artifact(manifest) is not None}
 
     def get_firmware_workflow_checkpoint(self):
         """Return a validated read-only projection of KACE's resume checkpoint."""
@@ -1561,6 +2100,7 @@ class Api:
         return {"status": "configured", "config": config, "detail": ""}
 
     def _invalidate_power_locked(self):
+        self._power_off_review = None
         self._remote_power_authority = None
         self._power_controller = None
         self._power_target = None
@@ -1579,6 +2119,7 @@ class Api:
                 self._power_selection = selection
                 self._power_host = host.strip().casefold()
                 self._ssh_attempt_gen += 1
+                self._ssh_host_key_challenge = None
                 self._invalidate_power_locked()
         return True
 
@@ -1639,7 +2180,7 @@ class Api:
             raise PowerControllerError("Remote KACE power configuration is disabled")
         return config.get("device")
 
-    def _run_power_action(self, host: str, device: str, action: str, power_context=None) -> dict:
+    def _run_power_action(self, host: str, device: str, action: str, power_context=None, approval_token=None) -> dict:
         """Authorize each Moonraker request against the session that supplied its config."""
         try:
             if not isinstance(host, str) or not host.strip():
@@ -1671,12 +2212,32 @@ class Api:
                         )
                         self._power_target = target
                     controller = self._power_controller
+                if action == "review_off":
+                    with self._power_lock:
+                        self._power_off_review = None
+                    review = controller.inspect_power_off()
+                    authorize()
+                    token = secrets.token_urlsafe(32)
+                    with self._power_lock:
+                        self._require_power_context_locked(context, host)
+                        if refresh_gen != self._power_refresh_gen:
+                            raise PowerControllerError("Power authority was superseded")
+                        self._power_off_review = {"token": token, "target": target,
+                                                  "review": review, "expires": time.monotonic() + 60}
+                    return {"ok": True, "review": review, "approval_token": token,
+                            "device": resolved_device, "power_context": context}
                 if action == "status":
                     status = controller.get_status()
                 elif action == "on":
                     status = controller.power_on()
                 elif action == "off":
-                    status = controller.power_off()
+                    with self._power_lock:
+                        approved, self._power_off_review = self._power_off_review, None
+                    if (not approved or not isinstance(approval_token, str)
+                            or not secrets.compare_digest(approval_token, approved["token"])
+                            or approved["target"] != target or time.monotonic() >= approved["expires"]):
+                        raise PowerControllerError("Normal OFF requires a fresh confirmation", "powerOffConfirmation")
+                    status = controller.power_off(approved_review=approved["review"], approved_until=approved["expires"])
                 elif action == "wait":
                     status = controller.wait_until_ready()
                 else:
@@ -1708,6 +2269,7 @@ class Api:
                 "device": device if isinstance(device, str) else None,
                 "status": "error",
                 "detail": str(exc),
+                "code": getattr(exc, "code", "powerActionFailed"),
                 "power_context": power_context,
             }
 
@@ -1717,8 +2279,31 @@ class Api:
     def power_on(self, host: str, device: str, power_context=None) -> dict:
         return self._run_power_action(host, device, "on", power_context)
 
-    def power_off(self, host: str, device: str, power_context=None) -> dict:
-        return self._run_power_action(host, device, "off", power_context)
+    def inspect_power_off(self, host: str, device: str, power_context=None) -> dict:
+        return self._run_power_action(host, device, "review_off", power_context)
+
+    def power_off(self, host: str, device: str, power_context=None, approval_token=None) -> dict:
+        return self._run_power_action(host, device, "off", power_context, approval_token)
+
+    def emergency_stop(self, host: str, power_context=None) -> dict:
+        # Logical emergency must not queue behind normal OFF polling/review or
+        # depend on relay configuration, printing state or temperature readings.
+        try:
+            with self._power_lock:
+                self._require_power_context_locked(power_context, host)
+                context = dict(power_context)
+                self._power_off_review = None
+                self._power_refresh_gen += 1  # Supersede queued normal actions.
+            def authorize():
+                with self._power_lock:
+                    self._require_power_context_locked(context, host)
+            controller = MoonrakerPowerController(host, "logical_emergency", authorize=authorize)
+            controller.emergency_stop()
+            authorize()
+            return {"ok": True, "status": "requested", "power_context": context}
+        except (PowerControllerError, TypeError, ValueError) as exc:
+            return {"ok": False, "status": "unknown", "code": "emergencyUnknown",
+                    "detail": str(exc), "power_context": power_context}
 
     def wait_power_ready(self, host: str, device: str, power_context=None) -> dict:
         return self._run_power_action(host, device, "wait", power_context)
@@ -1727,6 +2312,8 @@ class Api:
         """
         Reads user preferences from a local file, falling back to defaults.
         """
+        if self._smoke_mode:
+            return {"theme": "dark", "kace_auto_scan": False, "form_state": {}}
         defaults = {
             "theme": "dark",
             "kace_auto_scan": True,
@@ -1741,6 +2328,9 @@ class Api:
                         for k, v in defaults.items():
                             if k not in data:
                                 data[k] = v
+                        # Ignore legacy opt-outs: SD readback starts enabled each session.
+                        if isinstance(data.get("form_state"), dict):
+                            data["form_state"].pop("skip-write-verification", None)
                         return data
         except Exception as e:
             print(f"Error reading preferences: {e}", file=sys.stderr)
@@ -1755,7 +2345,6 @@ class Api:
             "image-source-select", "pi-model-select",
             "bootstrap-ui-select-imager", "crowsnest-enable", "ssh-username",
             "power-device-name",
-            "skip-write-verification",
         }
         if not isinstance(prefs, dict):
             return False
@@ -1804,7 +2393,7 @@ class Api:
             return False
 
 def _create_application_window(*, smoke_mode: bool = False):
-    api = Api()
+    api = Api(smoke_mode=smoke_mode)
     web_dir = bundled_path("web")
     html_path = web_dir / "index.html"
     
@@ -1869,7 +2458,12 @@ def _run_smoke_probe(window, result: dict, timeout_seconds: float) -> None:
 
 def run_pywebview_smoke_test(timeout_seconds: float = PYWEBVIEW_SMOKE_TIMEOUT_SECONDS) -> None:
     """Load the real frontend and JS bridge in an off-screen native window."""
+    import ssl
+
     verify_runtime_resources()
+    # urllib's default opener constructs HTTPSHandler even for Moonraker HTTP.
+    # Catch missing packaged TLS resources before a renderer-only smoke passes.
+    ssl.create_default_context()
     window = _create_application_window(smoke_mode=True)
     result: dict = {}
     webview.start(_run_smoke_probe, args=(window, result, timeout_seconds))

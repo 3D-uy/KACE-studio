@@ -34,7 +34,7 @@ def binding(**overrides):
 
 
 @pytest.fixture
-def storage(monkeypatch, tmp_path):
+def storage(monkeypatch, tmp_path, coherent_provisioning_candidate):
     monkeypatch.setattr(imager.sys, "platform", "win32")
     # No storage command reaches PowerShell or Win32 in these tests.
     query = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(binding()), stderr=""))
@@ -200,7 +200,9 @@ def test_worker_transports_authorized_identity_to_both_stages(monkeypatch):
     )
     monkeypatch.setattr(api, "_resolve_default_image", lambda _arch: ResolvedImage("fake.img", "a" * 64, 512))
     monkeypatch.setattr(api, "_validate_raw_image", lambda _path: 1024)
-    flash = Mock(return_value=(True, ""))
+    from tests.test_readback_outcome import evidence
+    flash = Mock(side_effect=lambda *_args, **kwargs: (True, evidence(
+        kwargs["operation_id"], IDENTITY, "a" * 64, 512)))
     injection = Mock(return_value=True)
     monkeypatch.setattr(main, "flash_drive", flash)
     monkeypatch.setattr(main, "inject_config", injection)
@@ -209,7 +211,7 @@ def test_worker_transports_authorized_identity_to_both_stages(monkeypatch):
     assert injection.call_args.kwargs["drive_identity"] == IDENTITY
 
 
-def test_authorized_snapshot_is_copied_before_starting_worker(monkeypatch):
+def test_authorized_snapshot_is_copied_before_starting_worker(monkeypatch, coherent_provisioning_candidate):
     api = main.Api()
     snapshot = dict(IDENTITY)
     api._drive_snapshots[99] = snapshot

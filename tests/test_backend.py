@@ -21,7 +21,7 @@ from backend.provisioning import ImageType
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("finalized_release_contract")
+pytestmark = pytest.mark.usefixtures("coherent_provisioning_candidate")
 
 
 _TEST_DISK_IDENTITY = {
@@ -129,11 +129,18 @@ class TestKaceBackend(unittest.TestCase):
         """
         Tests that port probing functions handle closed/dead IP sockets gracefully and return False.
         """
-        # Test probing an unroutable IP address
-        results = probe_ip_ports("192.0.2.1", ports=[22, 7125], timeout=0.1)
+        # A reserved address is not guaranteed unroutable on every host. Keep
+        # the production probe loop, but never open a real network socket.
+        with patch("backend.discovery.socket.socket") as factory:
+            factory.return_value.connect_ex.return_value = 10060
+            results = probe_ip_ports("192.0.2.1", ports=[22, 7125], timeout=0.1)
+            self.assertEqual(factory.return_value.settimeout.call_count, 2)
+            factory.return_value.settimeout.assert_called_with(0.1)
+            self.assertEqual(factory.return_value.close.call_count, 2)
         self.assertFalse(results.get(22, True), "SSH Port should report closed on unroutable IP")
         self.assertFalse(results.get(7125, True), "Moonraker Port should report closed on unroutable IP")
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_networkmanager_profile(self):
         """
         Tests that config injection creates valid wpa_supplicant AND NetworkManager 
@@ -217,6 +224,7 @@ class TestKaceBackend(unittest.TestCase):
         result = _get_country_from_timezone("America/Indiana/Indianapolis")
         self.assertEqual(result, "US")
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_config_injection_uses_default_username(self):
         """Tests that config injection uses the DEFAULT_USERNAME constant in userconf.txt."""
         import tempfile
@@ -243,6 +251,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_config_injection_country_code_from_timezone(self):
         """Tests that wpa_supplicant.conf uses the correct country code derived from timezone.
         Also verifies that custom.toml does NOT contain a [wlan] section (HIGH-01 fix —
@@ -295,6 +304,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_config_injection_default_country_when_no_timezone(self):
         """Tests that wpa_supplicant uses 'US' when no timezone is provided."""
         import tempfile
@@ -362,6 +372,7 @@ class TestKaceBackend(unittest.TestCase):
         # Should not raise
         session.send_input("test")
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_bootstrap_config_injection(self):
         """Tests that the kace-bootstrap.txt file is correctly generated."""
         import tempfile
@@ -403,6 +414,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_bootstrap_config_injection_preserves_active_low_selection(self):
         import tempfile
         import shutil
@@ -478,6 +490,7 @@ class TestKaceBackend(unittest.TestCase):
                 drive_identity=dict(_TEST_DISK_IDENTITY, number=1),
             )
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_wifi_credentials_injection_escaping(self):
         r"""
         Test that legal wifi values containing shell metacharacters (", ', ;, $, \)
@@ -605,6 +618,7 @@ class TestKaceBackend(unittest.TestCase):
         
         self.assertFalse(verify_password("wrong_password", hashed))
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_dashboard_ui_both_injection(self):
         """
         Verify that when dashboard_ui="both" is passed, the kace-bootstrap.txt
@@ -665,15 +679,20 @@ class TestKaceBackend(unittest.TestCase):
         import tempfile
         import shutil
         
+        from tests.test_bootstrap_contract import _find_bash
+        bash = _find_bash()
         try:
-            subprocess.run(["bash", "--version"], capture_output=True, check=True)
+            if bash is None:
+                raise FileNotFoundError("bash")
+            subprocess.run([bash, "--version"], capture_output=True, check=True, timeout=10)
         except (subprocess.SubprocessError, FileNotFoundError):
             raise unittest.SkipTest("bash not available on this platform")
             
         temp_dir = tempfile.mkdtemp()
         try:
             mock_boot_cfg = os.path.join(temp_dir, "kace-bootstrap.txt")
-            with open(mock_boot_cfg, "w") as f:
+            # Match the production atomic writer's UTF-8/LF wire format.
+            with open(mock_boot_cfg, "w", encoding="utf-8", newline="\n") as f:
                 f.write("DASHBOARD=fluidd\n")
                 f.write("CROWSNEST=true\n")
                 f.write("TIMEZONE=Europe/London\n")
@@ -684,38 +703,49 @@ class TestKaceBackend(unittest.TestCase):
                 
             posix_boot_cfg_path = mock_boot_cfg.replace("\\", "/")
             
-            modified_content = content.replace(
+            # Execute only the real argument/config/allowlist block. Running the
+            # bootstrap preamble would truncate a user log and register cleanup
+            # of /tmp files before the old banner-based exit could stop it.
+            start = content.index('DASHBOARD=""\nCROWSNEST=""')
+            end = content.index("# ── Resolve Printer User Home Directory", start)
+            parsing = content[start:end]
+            modified_content = parsing.replace(
                 '/boot/firmware/kace-bootstrap.txt', posix_boot_cfg_path
             ).replace(
                 '/boot/kace-bootstrap.txt', posix_boot_cfg_path
-            ).replace(
-                'exec > >(tee -a -i "$LOG_FILE") 2>&1', '# exec > >(tee -a -i "$LOG_FILE") 2>&1'
             )
-            
-            target_str = 'echo "--------------------------------------------------------"'
-            idx = modified_content.find(target_str)
-            if idx != -1:
-                next_idx = modified_content.find(target_str, idx + len(target_str))
-                if next_idx != -1:
-                    insert_pos = next_idx + len(target_str)
-                    modified_content = modified_content[:insert_pos] + "\nexit 0\n" + modified_content[insert_pos:]
-            
+            # Library mode loads production helpers without host setup or traps.
+            modified_content = (
+                'set -e\nexport KACE_BOOTSTRAP_LIB_ONLY=1\nsource "$1"\nshift\n'
+                + modified_content
+                + '\nprintf "Dashboard UI : %s\\nWebcam Stream: %s\\nTimezone     : %s\\n" '
+                '"$DASHBOARD" "$CROWSNEST" "$TIMEZONE"\n'
+            )
             temp_script = os.path.join(temp_dir, "bootstrap_test.sh")
             with open(temp_script, "w", newline="\n", encoding="utf-8") as f:
                 f.write(modified_content)
                 
             res = subprocess.run([
-                "bash", temp_script,
+                bash, temp_script, bootstrap_sh_path.replace("\\", "/"),
                 "--dashboard", "mainsail",
                 "--crowsnest", "false",
                 "--timezone", "America/New_York"
-            ], capture_output=True, text=True)
+            ], capture_output=True, text=True, timeout=10)
             
-            self.assertEqual(res.returncode, 0)
+            self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("Dashboard UI : mainsail", res.stdout)
             self.assertIn("Webcam Stream: false", res.stdout)
             self.assertIn("Timezone     : America/New_York", res.stdout)
-            
+
+            # This control proves the injected file was read: otherwise the CLI
+            # assertions above could pass while the fixture ignored that file.
+            fallback = subprocess.run(
+                [bash, temp_script, bootstrap_sh_path.replace("\\", "/")],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(fallback.returncode, 0, fallback.stderr)
+            self.assertIn("Dashboard UI : fluidd", fallback.stdout)
+            self.assertIn("Webcam Stream: true", fallback.stdout)
         finally:
             shutil.rmtree(temp_dir)
 
@@ -817,6 +847,7 @@ class TestKaceBackend(unittest.TestCase):
         self.assertEqual(_build_boot_path("/mock/path/dir"), "/mock/path/dir")
         self.assertEqual(_build_boot_path("C:\\temp\\dir"), "C:\\temp\\dir")
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_inject_config_integration_real_write(self):
         """
         Verify inject_config end-to-end using a real temp directory.
@@ -881,6 +912,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_userconf_hash_verification(self):
         """
         Verify that userconf.txt contains a valid SHA-512 crypt hash (Modular Crypt Format)
@@ -935,6 +967,7 @@ class TestKaceBackend(unittest.TestCase):
         result = _compute_wpa_psk("Root", "SalociN20")
         self.assertEqual(result, "096995fe921ae6d8e570d57a8dcb56c14f11d7841a4e20843b4b5d5bc3b44021")
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_cloud_init_injection(self):
         """
         Verify that user-data, network-config, meta-data are written with correct values,
@@ -1009,6 +1042,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_cloud_init_empty_wifi(self):
         """
         Verify that the wifis section is omitted from network-config when wifi_ssid is empty.
@@ -1044,6 +1078,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_cloud_init_missing_cmdline_handling(self):
         """
         Verify that missing cmdline.txt is handled gracefully (skips patch without failing inject_config).
@@ -1078,6 +1113,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_bootstrap_local_copy_and_version_injection(self):
         """
         Verify that inject_config copies bootstrap.sh to the boot partition,
@@ -1203,6 +1239,7 @@ class TestKaceBackend(unittest.TestCase):
         self.assertEqual(len(data["items"]), 1)
         self.assertEqual(data["items"][0]["name"], "file.txt")
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_inject_config_prebaked_flag(self):
         """
         Tests that inject_config properly writes PREBAKED=true or PREBAKED=false
@@ -1304,6 +1341,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_prebaked_cleans_existing_cloud_init_files(self):
         """
         Verify that when is_prebaked=True, any pre-existing cloud-init files
@@ -1355,6 +1393,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_non_prebaked_network_config_uses_plaintext_password(self):
         """
         Verify that for non-prebaked images, the network-config file uses the
@@ -1403,6 +1442,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_prebaked_preserves_nm_and_wpa_configs(self):
         """
         Verify that prebaked mode still writes wpa_supplicant.conf and
@@ -1452,6 +1492,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_prebaked_writes_headless_nm_txt(self):
         """
         Verify that prebaked mode writes headless_nm.txt to the boot partition
@@ -1494,6 +1535,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_vanilla_writes_firstrun_sh(self):
         """
         Verify that vanilla (non-prebaked) mode writes firstrun.sh to the boot
@@ -1555,6 +1597,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_prebaked_writes_firstrun_sh(self):
         """
         Verify that prebaked mode writes firstrun.sh to the boot partition
@@ -1624,6 +1667,7 @@ class TestKaceBackend(unittest.TestCase):
         finally:
             shutil.rmtree(temp_boot)
 
+    @pytest.mark.usefixtures("isolated_boot_refresh")
     def test_firstrun_trap_fallback_logic(self):
         """
         Verify that both generated firstrun.sh variants retain durable state,

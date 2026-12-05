@@ -71,7 +71,7 @@ def test_switching_dashboard_reuses_verified_archive_image_and_provenance(tmp_pa
 
 
 @pytest.mark.parametrize("architecture", ["32bit", "64bit"])
-def test_fluidd_boot_injection_carries_requested_dashboard_and_exact_bootstrap(tmp_path, monkeypatch, architecture):
+def test_fluidd_boot_injection_carries_requested_dashboard_and_exact_bootstrap(tmp_path, monkeypatch, architecture, coherent_provisioning_candidate):
     (tmp_path / "cmdline.txt").write_text('console=serial0,115200 rootwait\n')
     monkeypatch.setattr(imager, "get_boot_drive_letter", lambda *_a, **_k: str(tmp_path))
     monkeypatch.setattr(imager, "_verified_boot_volume", lambda path, *_a: path)
@@ -99,9 +99,10 @@ def test_frontend_selects_fluidd_profile_and_preserves_lite_dashboard_choices():
     if not node:
         pytest.skip('Node.js is required for frontend execution')
     app = (Path(main.__file__).parent / 'web/app.js').read_text(encoding='utf-8')
-    source = app[app.index('function startFlashing()'):app.index('function cancelFlashing()')]
+    source = app[app.index('function startFlashing(approval)'):app.index('function cancelFlashing()')]
     harness = r'''
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const nodes = new Map();
 const document = {getElementById(id) {
     if (!nodes.has(id)) nodes.set(id, {value:'',checked:false,style:{},dataset:{}});
@@ -113,7 +114,8 @@ const window = {updateDeviceState() {}, pywebview:{api:{start_flash(...args) {
 }}}};
 function updateProgress() {}
 function alert(message) {throw Error(message);}
-let lastFlashedDriveId;
+let completedFlash;
+let ejectRequestGeneration = 0;
 const driveIdentitySnapshots = new Map([['7', {number:7}]]);
 function set(id,value) {document.getElementById(id).value=value;}
 set('drive-select','7'); set('os-arch-select','64bit'); set('pi-model-select','pi5');
@@ -125,16 +127,19 @@ for (const dashboard of ['mainsail','fluidd','both']) {
     for (const source of ['default','raspios_lite','custom']) {
         set('image-source-select',source);
         set('custom-image-path','custom.img'); set('custom-image-type','custom_vanilla');
-        startFlashing();
+        startFlashing({driveId:'7',identity:driveIdentitySnapshots.get('7')});
         const args = calls.at(-1);
         assert.equal(args[6],dashboard);
         assert.equal(args[9],'64bit');
+        assert.equal(args[23],true);
+        assert.match(args[24],/^[0-9a-f]{32}$/);
         assert.equal(args[21],source === 'raspios_lite' ? 'raspios_vanilla' :
             source === 'custom' ? 'custom_vanilla' :
             dashboard === 'fluidd' ? 'fluidd_prebaked' : 'mainsailos_prebaked');
     }
 }
 assert.equal(calls.length,9);
+assert.equal(new Set(calls.map(args=>args[24])).size,9);
 '''
     result = subprocess.run([node, "-"], input=harness + source + scenario, capture_output=True, text=True, encoding="utf-8", timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr

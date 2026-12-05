@@ -88,6 +88,10 @@ def test_source_smoke_uses_hidden_real_application_contract(monkeypatch):
     assert runtime.create_kwargs["y"] == -32_000
     assert runtime.create_kwargs["url"].__class__ is main.KaceWsgiApp
     assert runtime.create_kwargs["js_api"].__class__ is main.Api
+    monkeypatch.setattr(main, "list_drives", lambda: pytest.fail("Smoke touched real storage"))
+    api = runtime.create_kwargs["js_api"]
+    assert api.get_drives() == []
+    assert api.get_preferences()["kace_auto_scan"] is False
     assert runtime.window.hidden is True
     assert runtime.window.destroyed is True
 
@@ -104,3 +108,22 @@ def test_source_smoke_fails_closed_on_bridge_mismatch(monkeypatch):
     with pytest.raises(RuntimeError, match="runtime contract mismatch"):
         main.run_pywebview_smoke_test(timeout_seconds=1)
     assert runtime.window.destroyed is True
+
+
+def test_smoke_rejects_missing_tls_runtime_before_opening_window(monkeypatch):
+    import ssl
+    import main
+
+    runtime = _FakeWebView({
+        "title": "KACE Studio", "ready": True, "root": True, "bridge": True,
+    })
+    monkeypatch.setattr(main, "webview", runtime)
+    monkeypatch.setattr(main, "verify_runtime_resources", lambda: None)
+
+    def missing_certificate_file(*args, **kwargs):
+        raise FileNotFoundError("TLS runtime certificate file is missing")
+
+    monkeypatch.setattr(ssl, "create_default_context", missing_certificate_file)
+    with pytest.raises(FileNotFoundError, match="TLS runtime certificate"):
+        main.run_pywebview_smoke_test(timeout_seconds=1)
+    assert runtime.create_kwargs is None

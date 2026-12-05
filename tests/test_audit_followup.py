@@ -14,6 +14,7 @@ import pytest
 import main
 from backend import imager, kace_writer, resources
 from tests.test_drive_identity import snapshot
+from tests.test_readback_outcome import evidence
 
 
 def image_file(tmp_path, content=b"A"):
@@ -53,7 +54,9 @@ def test_completion_requires_own_operation_and_successful_exit(tmp_path, monkeyp
         info._obj.hProcess = 123
         status = Path(kace_writer._expected_status_path(3, contract["operation_id"]))
         statuses.append(status)
-        status.write_text(encode({"status": "success", "operation_id": "f" * 32 if foreign else contract["operation_id"]}))
+        status.write_text(encode({"status": "success", "operation_id": "f" * 32 if foreign else contract["operation_id"],
+                                 "readback": evidence(contract["operation_id"], contract["disk_identity"],
+                                                      contract["image_sha256"], contract["image_size"])}))
         return True
     def exited(_handle, value):
         value._obj.value = exit_code
@@ -115,14 +118,14 @@ def test_firmware_download_passes_originating_generation_and_rejects_stale_view(
     harness = '''const assert = require('node:assert/strict');
 const window = globalThis;
 let firmwareGeneration = 9, sshConnected = true;
-const button = {dataset: {remotePath:'kace/firmware.bin',generation:'9'}, disabled:false};
+const button = {dataset: {remotePath:'kace/firmware.bin',generation:'9',workflowId:'flow',sequence:'3'}, disabled:false};
 const document = {getElementById() {return button;}};
 const calls=[];
-window.pywebview={api:{download_file(...args) {calls.push(args);return Promise.resolve(true);}}};
+window.pywebview={api:{download_kace_firmware(...args) {calls.push(args);return Promise.resolve(true);}}};
 '''
     scenario = '''
 assert.equal(downloadKaceFirmwareArtifact(),true);
-assert.deepEqual(calls,[['kace/firmware.bin',9]]);
+assert.deepEqual(calls,[['flow',3,9,'kace/firmware.bin']]);
 firmwareGeneration=10;
 assert.equal(downloadKaceFirmwareArtifact(),false);
 firmwareGeneration=9;sshConnected=false;

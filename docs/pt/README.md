@@ -6,7 +6,11 @@
 
 **Prepare seu Raspberry Pi para o Klipper em um aplicativo Windows.**
 
-[![KACE Studio 0.5.0-rc.3](https://img.shields.io/badge/Studio-0.5.0--rc.3-e88c30?style=flat-square)](../../release-contract.json) [![Status: pre-release](https://img.shields.io/badge/status-pre--release-d29b32?style=flat-square)](#project-status) [![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square)](#platform-and-requirements) [![Python 3.11 / 3.12](https://img.shields.io/badge/Python-3.11%20%2F%203.12-3776AB?style=flat-square&logo=python&logoColor=white)](../DEVELOPMENT.md) [![CI / tests](https://img.shields.io/github/actions/workflow/status/3D-uy/KACE-studio/ci.yml?branch=main&style=flat-square&label=CI%20%2F%20tests&logo=githubactions&logoColor=white)](https://github.com/3D-uy/KACE-studio/actions/workflows/ci.yml) [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-2d718f?style=flat-square)](../../LICENSE) [![GitHub stars](https://img.shields.io/github/stars/3D-uy/KACE-studio?style=flat-square&logo=github&label=stars&color=e3b341)](https://github.com/3D-uy/KACE-studio) [![WebView2 Runtime](https://img.shields.io/badge/renderer-WebView2-0078D4?style=flat-square)](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) [![KACE integration](https://img.shields.io/badge/integration-KACE-e88c30?style=flat-square)](#kace-integration) [![PyWebView](https://img.shields.io/badge/desktop-PyWebView-454545?style=flat-square)](../../requirements.txt)
+[![KACE Studio 0.6.0-rc.1](https://img.shields.io/badge/Studio-0.6.0--rc.1-e88c30?style=flat-square)](../../release-contract.json) [![Status: pre-release](https://img.shields.io/badge/status-pre--release-d29b32?style=flat-square)](#project-status) [![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square)](#platform-and-requirements) [![Python 3.11 / 3.12](https://img.shields.io/badge/Python-3.11%20%2F%203.12-3776AB?style=flat-square&logo=python&logoColor=white)](../DEVELOPMENT.md) [![CI / tests](https://img.shields.io/github/actions/workflow/status/3D-uy/KACE-studio/ci.yml?branch=main&style=flat-square&label=CI%20%2F%20tests&logo=githubactions&logoColor=white)](https://github.com/3D-uy/KACE-studio/actions/workflows/ci.yml) [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-2d718f?style=flat-square)](../../LICENSE) [![GitHub stars](https://img.shields.io/github/stars/3D-uy/KACE-studio?style=flat-square&logo=github&label=stars&color=e3b341)](https://github.com/3D-uy/KACE-studio) [![WebView2 Runtime](https://img.shields.io/badge/renderer-WebView2-0078D4?style=flat-square)](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) [![KACE integration](https://img.shields.io/badge/integration-KACE-e88c30?style=flat-square)](#kace-integration) [![PyWebView](https://img.shields.io/badge/desktop-PyWebView-454545?style=flat-square)](../../requirements.txt)
+
+**KACE Studio 0.6.0-rc.1 para testes controlados em bancada.** Entre no GitHub, baixe o artefato do Actions para Windows x64 e extraia o ZIP. A compilação usa o KACE Core 0.10.0-rc.1. Um segundo ambiente Windows reproduziu o EXE sem assinatura do commit `05c2118`. A qualificação física continua pendente. [Artefato de bancada](https://github.com/3D-uy/KACE-studio/actions/runs/45675094914/artifacts/15050854569) · [CI e compilação independente](https://github.com/3D-uy/KACE-studio/actions/runs/45675094914)
+
+Na pasta extraída, execute `Get-FileHash .\KACE-studio.exe -Algorithm SHA256`. O SHA-256 do EXE deve ser `dcd9f403f5d1aadae97f7c44acf6b3429e975e265f753f0f80d0994eb160568e`.
 
 🌐 [English](../../README.md) · [Español](../es/README.md) · [Português](README.md)
 
@@ -14,7 +18,7 @@ O KACE Studio orienta a escolha de uma imagem Raspberry Pi, a configuração do 
 
 **O KACE Studio prepara o host; o KACE configura a impressora.**
 
-**[⬇ Baixar para Windows x64 (ZIP)](https://github.com/3D-uy/KACE-studio/releases/download/v0.5.0-rc.3/KACE-Studio-0.5.0-rc.3-Windows-x64.zip)** · [Releases](https://github.com/3D-uy/KACE-studio/releases) · [KACE](https://github.com/3D-uy/KACE)
+**[⬇ Baixar 0.5.0-rc.3 para Windows x64 (ZIP)](https://github.com/3D-uy/KACE-studio/releases/download/v0.5.0-rc.3/KACE-Studio-0.5.0-rc.3-Windows-x64.zip)** · [Releases](https://github.com/3D-uy/KACE-studio/releases) · [KACE](https://github.com/3D-uy/KACE)
 
 ## ✨ O que o Studio faz
 
@@ -30,6 +34,10 @@ O KACE Studio orienta a escolha de uma imagem Raspberry Pi, a configuração do 
 > **Escolher hardware → Escolher imagem → Configurar primeiro boot → Gravar e verificar<br>→ Iniciar o Pi → Conectar por SSH → Continuar com o KACE**
 
 O Imager alinha as configurações em pares e abre as opções do relé GPIO ao ativá-lo. A busca pausa quando novos dispositivos respondem. Escolha Conectar, Continuar buscando (endereços já revisados não pausam novamente) ou Parar busca. Cada período dura até dez minutos; encontrar um dispositivo não verifica uma instalação do KACE.
+
+A leitura posterior está habilitada por padrão. Omiti-la é uma escolha manual da sessão atual e não é salva como preferência. O diálogo final informa explicitamente se a leitura da imagem foi verificada ou omitida. Essa verificação cobre a imagem gravada antes da injeção da configuração de primeiro boot; a instalação do KACE ainda exige sua própria verificação na Pi.
+
+A opção Crowsnest solicita sua instalação durante o provisionamento. Quando desmarcada, preserva os arquivos ou o serviço Crowsnest já presentes na imagem; não os desinstala.
 
 <a id="quick-start"></a>
 <a id="download-and-install"></a>
@@ -75,6 +83,8 @@ Capturas reais do aplicativo Windows. Mostram a preparação, não uma gravaçã
 O Studio cuida da imagem, do primeiro boot e do acesso remoto. O [KACE](https://github.com/3D-uy/KACE/blob/main/docs/pt/README.md) cuida da configuração da impressora, dos fluxos de firmware MCU suportados, da aplicação e da verificação da instalação.
 
 Inicie o bootstrap pelo espaço de trabalho SSH e continue com o assistente do KACE no Pi. Algumas etapas de firmware exigem ação manual; conclua a verificação do KACE antes de colocar a impressora em operação.
+
+Se o servidor SSH for desconhecido, compare a impressão digital SHA-256 exibida com a do Pi por um canal confiável. Aceite somente se coincidir; o Studio pedirá as credenciais novamente antes de conectar. Uma chave alterada bloqueia a conexão e deve ser investigada antes de substituir a identidade salva.
 
 No código atual, o botão com bandeira acima do botão de tema claro/escuro alterna
 espanhol, inglês e português e lembra sua escolha na próxima abertura.
@@ -141,4 +151,10 @@ Correções no código-fonte: redirecionamentos do Moonraker são rejeitados. Co
 
 Novas execuções do bootstrap configuram um diário persistente do Linux com orçamento de 64 MiB, retenção de sete dias e sincronização a cada 30 segundos. Após uma inicialização interrompida, use `journalctl -b -1`; registros não sincronizados antes de um travamento ou corte podem ser perdidos. Isso não diagnostica nem corrige a causa de um travamento do host.
 
-Em uma perda recuperável de SSH, também após o bootstrap, o Studio mostra a desconexão, desativa os controles da sessão e mantém o último progresso visível. A sessão de terminal ociosa exige uma resposta do servidor a cada dez segundos, com limite de cinco segundos para responder, evitando permanecer conectada indefinidamente quando o host deixa de responder. Ao reconectar, consulta o checkpoint remoto; a reconexão não comprova a conclusão. Use o novo executável e seu bootstrap correspondente para E2E; abrir o Studio não atualiza uma instalação anterior do Pi.
+Em uma perda recuperável de SSH, também após o bootstrap, o Studio mostra a desconexão, desativa os controles da sessão e mantém o último progresso visível. A sessão de terminal ociosa consulta o servidor a cada dez segundos, com limite de cinco segundos por tentativa; uma resposta temporariamente lenta mantém o transporte SSH ativo por até 45 segundos sem resposta. Se o host permanecer silencioso, o Studio desconecta dentro desse limite. Ao reconectar, consulta o checkpoint remoto; a reconexão não comprova a conclusão. Use o novo executável e seu bootstrap correspondente para E2E; abrir o Studio não atualiza uma instalação anterior do Pi.
+
+Atualização no código-fonte: quando o KACE gera a configuração, Baixar configuração no cabeçalho do fluxo salva um ZIP com printer.cfg e o macros.cfg opcional escolhido nesse fluxo. Exporta arquivos gerados; não os instala. Exige a sessão SSH e o checkpoint atuais. Um executável anterior não recebe este botão até ser recompilado.
+
+### Firmware aguardando intervenção manual
+
+Se o firmware aguarda intervenção na placa e o Studio bloqueia o desligamento normal, confira a placa, o método de entrega e o checkpoint. Após perda de SSH, reconecte ao mesmo host e consulte o checkpoint, os aquecedores e o estado do trabalho antes de tentar novamente. Siga na bancada o procedimento da placa. A parada de emergência envia um comando ao Klipper. Se for necessário isolamento físico, aplique o procedimento documentado do equipamento.

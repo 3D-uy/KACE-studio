@@ -1,17 +1,23 @@
 // KACE Desktop Web App logic
 
 let activeTab = 'imager-tab';
-let lastFlashedDriveId = null;
+let completedFlash = null;
+let pendingDriveApproval = null;
+let driveScanGeneration = 0;
+let ejectRequestGeneration = 0;
 const driveIdentitySnapshots = new Map();
 let term = null;
 let fitAddon = null;
 let searchAddon = null;
 let sshConnected = false;
+let terminalShellOpen = false;
 let currentDeviceIp = "";
 let currentDeviceName = "";
 let loginState = 'DISCONNECTED'; // 'DISCONNECTED', 'PROMPTING_USER', 'PROMPTING_PASS', 'CONNECTING'
 let loginUsername = '';
 let loginPassword = '';
+let pendingHostKey = null;
+let approvedHostSelection = null;
 let connectedUsername = 'kace';
 let currentLoginInput = '';
 let printerPowerStatus = 'init';
@@ -25,6 +31,9 @@ let powerTargetReady = Promise.resolve(false);
 let powerRequestSequence = 0;
 let powerStatusRequest = null;
 let powerAuthorityRequest = 0;
+let pendingTerminalData = [];
+let pendingTerminalClosedGeneration = null;
+let configurationRecovery = null;
 
 let userPreferences = { theme: 'dark', kace_auto_scan: true, form_state: {} };
 
@@ -127,7 +136,7 @@ window.addEventListener('pywebviewready', () => {
 });
 
 // Tab Switching Routing
-function switchTab(tabId) {
+function switchTab(tabId, { focusContent = false } = {}) {
     document.querySelectorAll('.tab-content').forEach(tab => {
         tab.classList.remove('active');
     });
@@ -156,32 +165,60 @@ function switchTab(tabId) {
 
     // Refresh SFTP Panel status
     refreshSftpBrowser();
+
+    // Next leaves its control in the hidden panel. Move focus only for this
+    // explicit advance; sidebar, validation and background updates own theirs.
+    if (focusContent) {
+        const panel = document.getElementById(tabId);
+        const target = [...panel.querySelectorAll('input, select, textarea, button, [tabindex="0"]')]
+            .find(control => !control.matches(':disabled') && control.getClientRects().length
+                && getComputedStyle(control).visibility !== 'hidden');
+        if (target) {
+            target.focus();
+        } else {
+            const heading = panel.querySelector('h2');
+            if (heading) {
+                heading.tabIndex = -1;
+                heading.focus();
+            }
+        }
+    }
 }
 
 // Drive Management (Stage A)
+function driveOptionText(drive) {
+    const risk = drive.high_risk ? ` [${studioText('driveRisk')}]` : '';
+    return `${drive.name} (${drive.size}) [${studioText('driveNumber')} ${drive.id}]${risk}`;
+}
+
 function refreshDrives() {
     const driveSelect = document.getElementById('drive-select');
-    driveSelect.innerHTML = '<option value="">Scanning for removable drives...</option>';
+    const previous = driveSelect.value;
+    const generation = ++driveScanGeneration;
+    driveIdentitySnapshots.clear();
+    driveSelect.innerHTML = `<option value="" data-ui-text="driveScanning">${studioText('driveScanning')}</option>`;
 
     if (window.pywebview && window.pywebview.api) {
         window.pywebview.api.get_drives().then((drives) => {
+            if (generation !== driveScanGeneration) return;
             driveSelect.innerHTML = '';
             driveIdentitySnapshots.clear();
             if (drives.length === 0) {
-                driveSelect.innerHTML = '<option value="">No removable drives found.</option>';
+                driveSelect.innerHTML = `<option value="" data-ui-text="driveEmpty">${studioText('driveEmpty')}</option>`;
                 return;
             }
             drives.forEach(drive => {
                 driveIdentitySnapshots.set(String(drive.id), Object.freeze({ ...drive }));
                 const opt = document.createElement('option');
                 opt.value = drive.id;
-                const riskLabel = drive.high_risk ? ' [HIGH-RISK HDD/SSD]' : '';
-                opt.textContent = `${drive.name} (${drive.size}) [Drive ${drive.id}]${riskLabel}`;
+                opt.textContent = driveOptionText(drive);
                 driveSelect.appendChild(opt);
             });
+            if (driveIdentitySnapshots.has(previous)) driveSelect.value = previous;
         }).catch(err => {
+            if (generation !== driveScanGeneration) return;
             console.error("Failed to load drives: ", err);
-            driveSelect.innerHTML = '<option value="">Error querying drives.</option>';
+            driveSelect.innerHTML = `<option value="" data-ui-text="driveQueryFailed">${studioText('driveQueryFailed')}</option>`;
         });
     } else {
         // Mock drives in pure web debug mode
@@ -417,6 +454,10 @@ function initIllustratedSelects() {
                 row.className = 'illustrated-option';
                 row.setAttribute('role', 'option');
                 row.setAttribute('aria-label', option.textContent);
+                if (option.title) {
+                    row.title = option.title;
+                    row.setAttribute('aria-description', option.title);
+                }
                 row.setAttribute('aria-disabled', String(option.disabled));
                 row.appendChild(content(option, true));
                 row.addEventListener('mousedown', event => event.preventDefault());
@@ -451,6 +492,7 @@ function initIllustratedSelects() {
                 else trigger.removeAttribute(attribute);
             });
             trigger.disabled = select.disabled || !options.length;
+            trigger.title = select.selectedOptions[0]?.title || '';
             trigger.replaceChildren(content(select.selectedOptions[0], false));
             const arrow = document.createElement('i');
             arrow.className = 'fa-solid fa-chevron-down';
@@ -577,6 +619,10 @@ function applyStudioLanguage() {
     document.querySelectorAll('[data-ui-text]').forEach(el => {
         el.textContent = studioText(el.dataset.uiText);
     });
+    document.querySelectorAll('option[data-ui-title]').forEach(option => {
+        option.title = studioText(option.dataset.uiTitle);
+        if (option.selected) updateSelectDescription(option.parentElement.id);
+    });
     document.querySelectorAll('[data-ui-placeholder]').forEach(el => {
         el.placeholder = studioText(el.dataset.uiPlaceholder);
     });
@@ -593,6 +639,8 @@ function applyStudioLanguage() {
     const stop = document.getElementById('stop-first-boot-scan');
     if (start) start.textContent = studioText('search');
     if (stop) stop.textContent = studioText('stop');
+    const powerButton = document.getElementById('printer-power-btn');
+    if (powerButton) powerButton.ariaLabel = `${studioText('powerLabel')}: ${studioText(`powerState_${printerPowerStatus}`)}`;
     updateStudioLanguageButton();
 }
 
@@ -672,7 +720,18 @@ function initValidationListeners() {
     }
 }
 
+function customImageSelection() {
+    if (document.getElementById('image-source-select').value !== 'custom') return null;
+    return {
+        path: document.getElementById('custom-image-path').value.trim(),
+        family: document.getElementById('custom-image-type').value,
+        arch: document.getElementById('os-arch-select').value,
+        model: document.getElementById('pi-model-select').value,
+    };
+}
+
 function openFormatModal() {
+    pendingDriveApproval = null;
     clearInputErrors();
     let hasErrors = false;
 
@@ -687,7 +746,8 @@ function openFormatModal() {
 
     const driveSelect = document.getElementById('drive-select');
     const driveId = driveSelect.value;
-    if (!driveId) {
+    const selectedIdentity = driveIdentitySnapshots.get(String(driveId));
+    if (!driveId || (window.pywebview?.api && !selectedIdentity)) {
         showInputError('drive-select', studioText('driveRequired'));
         hasErrors = true;
     }
@@ -762,17 +822,25 @@ function openFormatModal() {
     modalDriveName.textContent = '';
     const prefix = document.createTextNode(studioText('targetDrivePrefix'));
     const strong = document.createElement('strong');
-    strong.textContent = selectedOption.textContent;
+    strong.textContent = selectedIdentity?.serial_number
+        ? `${selectedOption.textContent} · ${studioText('driveSerial')} ${selectedIdentity.serial_number}`
+        : selectedOption.textContent;
     modalDriveName.appendChild(prefix);
     modalDriveName.appendChild(strong);
 
-    const selectedIdentity = driveIdentitySnapshots.get(String(driveId));
+    const custom = customImageSelection();
+    pendingDriveApproval = {driveId, identity: selectedIdentity, custom};
+    const customArchPanel = document.getElementById('custom-arch-confirmation');
+    customArchPanel.hidden = imageSource !== 'custom';
+    document.getElementById('custom-arch-summary').textContent = custom
+        ? `${custom.path} · ${custom.model} · ${custom.arch}` : '';
+    document.getElementById('custom-arch-ack').checked = false;
     const highRiskPanel = document.getElementById('high-risk-drive-confirmation');
     const highRiskInput = document.getElementById('high-risk-confirm-input');
     const highRiskPhrase = document.getElementById('high-risk-confirm-phrase');
     const agreeButton = document.getElementById('modal-agree-btn');
     if (selectedIdentity && selectedIdentity.high_risk) {
-        const expectedPhrase = `ERASE DRIVE ${selectedIdentity.number}`;
+        const expectedPhrase = studioText('eraseDrivePhrase').replace('{number}', selectedIdentity.number);
         highRiskPanel.style.display = 'block';
         highRiskInput.value = '';
         highRiskInput.dataset.expectedPhrase = expectedPhrase;
@@ -790,6 +858,7 @@ function openFormatModal() {
 }
 
 function closeFormatModal() {
+    pendingDriveApproval = null;
     closeStudioModal('format-modal');
 }
 
@@ -804,60 +873,81 @@ function closeSuccessModal() {
     closeStudioModal('success-modal');
 }
 
+function renderEjectState(state) {
+    const button = document.getElementById('eject-btn');
+    if (!button) return;
+    const pending = state === 'pending';
+    const safe = state === 'safe';
+    const key = pending ? 'ejecting' : safe ? 'ejectSafe' : 'eject';
+    const icon = pending ? 'spinner fa-spin' : safe ? 'check' : 'eject';
+    button.disabled = pending || safe;
+    button.className = safe ? 'btn btn-success' : 'btn btn-secondary';
+    button.dataset.uiLabel = safe ? 'ejectSafeHint' : key;
+    button.title = studioText(button.dataset.uiLabel);
+    button.setAttribute('aria-label', button.title);
+    button.innerHTML = `<i class="fa-solid fa-${icon}" aria-hidden="true"></i> <span data-ui-text="${key}">${studioText(key)}</span>`;
+}
+
 function ejectFlashedDrive() {
-    if (lastFlashedDriveId === null) {
-        alert("No drive selection available to eject.");
+    const receipt = completedFlash;
+    if (!receipt) {
+        alert(studioText('ejectNoDrive'));
         return;
     }
-    const ejectBtn = document.getElementById('eject-btn');
-    if (ejectBtn) {
-        ejectBtn.disabled = true;
-        ejectBtn.removeAttribute('title');
-        ejectBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Ejecting...';
-    }
+    renderEjectState('pending');
+    const generation = ++ejectRequestGeneration;
+    const current = () => generation === ejectRequestGeneration && completedFlash === receipt;
 
     if (window.pywebview && pywebview.api && pywebview.api.eject_drive) {
-        pywebview.api.eject_drive(parseInt(lastFlashedDriveId))
+        pywebview.api.eject_drive(receipt.disk_identity.number, receipt.operation_id)
             .then(res => {
+                if (!current()) return;
                 if (res && res.success) {
-                    if (ejectBtn) {
-                        ejectBtn.className = "btn btn-success";
-                        ejectBtn.innerHTML = '<i class="fa-solid fa-check"></i> Safe to Remove';
-                        ejectBtn.title = res.message || "The SD card is safe to remove.";
-                    }
+                    renderEjectState('safe');
                     refreshDrives();
                 } else {
-                    alert("Error ejecting drive: " + (res.error || "Unknown error"));
-                    if (ejectBtn) {
-                        ejectBtn.disabled = false;
-                        ejectBtn.innerHTML = '<i class="fa-solid fa-eject"></i> Eject SD Card';
-                    }
+                    alert(studioText('ejectFailed'));
+                    renderEjectState('idle');
                 }
             })
-            .catch(err => {
-                alert("Failed to eject drive: " + err);
-                if (ejectBtn) {
-                    ejectBtn.disabled = false;
-                    ejectBtn.innerHTML = '<i class="fa-solid fa-eject"></i> Eject SD Card';
-                }
+            .catch(() => {
+                if (!current()) return;
+                alert(studioText('ejectFailed'));
+                renderEjectState('idle');
             });
     } else {
-        alert("Eject is only supported on Windows Desktop mode.");
-        if (ejectBtn) {
-            ejectBtn.disabled = false;
-            ejectBtn.innerHTML = '<i class="fa-solid fa-eject"></i> Eject SD Card';
-        }
+        alert(studioText('ejectDesktopOnly'));
+        renderEjectState('idle');
     }
 }
 
 function confirmAndFlash() {
+    const approval = pendingDriveApproval;
+    if (!approval || !document.getElementById('format-modal').open) return;
+    const current = driveIdentitySnapshots.get(String(approval.driveId));
+    if (document.getElementById('drive-select').value !== approval.driveId ||
+        (window.pywebview?.api && (!approval.identity || !current || Object.keys(approval.identity).some(
+            key => approval.identity[key] !== current[key])))) {
+        closeFormatModal();
+        showInputError('drive-select', studioText('driveApprovalExpired'));
+        updateInputErrorSummary();
+        return;
+    }
+    const custom = customImageSelection();
+    if (Boolean(custom) !== Boolean(approval.custom) ||
+        (custom && Object.keys(custom).some(key => custom[key] !== approval.custom[key]))) {
+        closeFormatModal();
+        showInputError('custom-image-path', studioText('customSelectionChanged'));
+        updateInputErrorSummary();
+        return;
+    }
     const highRiskInput = document.getElementById('high-risk-confirm-input');
     if (highRiskInput.dataset.expectedPhrase &&
         highRiskInput.value.trim() !== highRiskInput.dataset.expectedPhrase) {
         return;
     }
     closeFormatModal();
-    startFlashing();
+    startFlashing(approval);
 }
 
 function togglePowerRelaySettings() {
@@ -869,20 +959,20 @@ function togglePowerRelaySettings() {
     }
 }
 
-function startFlashing() {
-    const driveSelect = document.getElementById('drive-select');
-    const driveId = driveSelect.value;
-    const driveIdentity = driveIdentitySnapshots.get(String(driveId));
-    if (window.pywebview && window.pywebview.api && !driveIdentity) {
-        window.updateDeviceState("ERROR", 0, "Target drive identity expired. Refresh the drive list and select it again.");
-        return;
-    }
+function startFlashing(approval) {
+    const {driveId, identity: driveIdentity} = approval;
     const highRiskInput = document.getElementById('high-risk-confirm-input');
     const highRiskConfirmed = !driveIdentity?.high_risk || (
         highRiskInput.dataset.expectedPhrase &&
         highRiskInput.value.trim() === highRiskInput.dataset.expectedPhrase
     );
-    lastFlashedDriveId = driveId;
+    ejectRequestGeneration++;
+    completedFlash = null;
+    const flashError = document.getElementById('flash-error');
+    if (flashError) {
+        flashError.hidden = true;
+        flashError.textContent = '';
+    }
 
     // Hardware, OS & Arch
     const piModel = document.getElementById('pi-model-select').value;
@@ -939,6 +1029,11 @@ function startFlashing() {
         imageType = 'raspios_vanilla';
     }
 
+    // Correlation belongs to this request, before asynchronous backend replies.
+    const flashOperationId = crypto.randomUUID().replaceAll('-', '');
+    const flashRequest = {operation_id: flashOperationId, disk_identity: {...driveIdentity}};
+    window.activeFlashOperation = flashRequest;
+
     // Show progress elements
     const flashBtn = document.getElementById('flash-action-btn');
     const cancelBtn = document.getElementById('cancel-flash-btn');
@@ -979,13 +1074,17 @@ function startFlashing() {
             restartKlipperWhenPowered,
             imageType,
             wifiSecurity,
-            verifyWrite
+            verifyWrite,
+            flashOperationId,
+            imageSource === 'custom' && document.getElementById('custom-arch-ack').checked
         ).then(res => {
+            if (window.activeFlashOperation?.operation_id !== flashOperationId) return;
             if (!res) {
-                window.updateDeviceState("ERROR", 0, "Flashing aborted or failed.");
+                window.updateDeviceState("ERROR", 0, "Flashing aborted or failed.", flashRequest);
             }
         }).catch(err => {
-            window.updateDeviceState("ERROR", 0, "Error triggering flash process: " + err);
+            if (window.activeFlashOperation?.operation_id !== flashOperationId) return;
+            window.updateDeviceState("ERROR", 0, "Error triggering flash process: " + err, flashRequest);
         });
     } else {
         // Mock progress in browser UI (Debug/Dev Mode)
@@ -997,7 +1096,7 @@ function startFlashing() {
                 clearInterval(interval);
                 window.updateDeviceState("FLASHING", 95, "Injecting system configuration files...");
                 setTimeout(() => {
-                    window.updateDeviceState("FLASHED", 100, "SD Card successfully flashed and provisioned!");
+                    window.updateDeviceState("ERROR", 0, studioText('readbackEvidenceMissing'), flashRequest);
                 }, 1000);
             }
         }, 300);
@@ -1020,7 +1119,53 @@ function cancelFlashing() {
 // Global functions exposed to Python flasher thread and state machine
 let currentDeviceState = "UNKNOWN";
 
-window.updateDeviceState = function (state, progress, message) {
+function flashResultMatchesRequest(result) {
+    const request = window.activeFlashOperation;
+    if (!request || !result || result.operation_id !== request.operation_id) return false;
+    return ['number', 'serial_number', 'path', 'size_bytes', 'unique_id'].every(field =>
+        result.disk_identity?.[field] === request.disk_identity[field]);
+}
+
+function renderFlashReadback(result) {
+    const labels = {
+        'flash-readback-result': result.status === 'verified' ? 'readbackVerified' : 'readbackSkipped',
+        'flash-readback-scope': 'readbackScope',
+        'flash-next-steps': 'flashNextSteps',
+    };
+    for (const [id, key] of Object.entries(labels)) {
+        const element = document.getElementById(id);
+        element.dataset.uiText = key;
+        element.textContent = studioText(key);
+    }
+}
+
+window.updateDeviceState = function (state, progress, message, flashContext = null) {
+    if (flashContext && !flashResultMatchesRequest(flashContext)) return;
+    if (state === 'FLASHED') {
+        if (!flashContext) {
+            state = 'ERROR';
+            message = studioText('readbackEvidenceMissing');
+            flashContext = window.activeFlashOperation;
+        } else if (flashContext.schema !== 'kace-studio-readback/v1'
+            || !['verified', 'skipped'].includes(flashContext.status)) {
+            state = 'ERROR';
+            message = studioText('readbackEvidenceMissing');
+        }
+    }
+    if (state === 'ERROR' && !flashContext && window.activeFlashOperation) {
+        // SSH and other independent operations still use the generic error
+        // event. They cannot cancel an in-flight image operation or its UI.
+        if (term) term.write(`\x1b[1;31m[Error] ${message}\x1b[0m\r\n`);
+        if (activeTab === 'terminal-tab') {
+            updateConnectionStatus(false);
+            showTroubleshootingPrompt(message);
+        }
+        return;
+    }
+    if (state === 'ERROR') {
+        window.activeFlashOperation = null;
+        document.getElementById('success-modal')?.close();
+    }
     console.log(`State Transition: ${currentDeviceState} -> ${state} (${progress}%) - ${message}`);
     currentDeviceState = state;
 
@@ -1045,6 +1190,9 @@ window.updateDeviceState = function (state, progress, message) {
             }
             break;
         case 'FLASHED':
+            completedFlash = flashContext;
+            window.activeFlashOperation = null;
+            renderFlashReadback(flashContext);
             startFirstBootDiscovery();
             flashBtn.disabled = false;
             updateProgress(100, message);
@@ -1055,13 +1203,7 @@ window.updateDeviceState = function (state, progress, message) {
             const progressFillDone = document.getElementById('btn-progress-fill');
             if (progressFillDone) progressFillDone.style.width = '0%';
 
-            const ejectBtn = document.getElementById('eject-btn');
-            if (ejectBtn) {
-                ejectBtn.disabled = false;
-                ejectBtn.removeAttribute('title');
-                ejectBtn.className = "btn btn-secondary";
-                ejectBtn.innerHTML = '<i class="fa-solid fa-eject"></i> Eject SD Card';
-            }
+            renderEjectState('idle');
             showStudioModal('success-modal', 'success-done-btn');
 
             // Hide cancel button
@@ -1075,18 +1217,18 @@ window.updateDeviceState = function (state, progress, message) {
             showFlashNotification();
             break;
         case 'CONNECTING':
-            if (term) term.write(`\x1b[1;33m[Status] ${message}\x1b[0m\r\n`);
+            if (term) term.write(`\x1b[1;33m${studioText(message) || message}\x1b[0m\r\n`);
             break;
         case 'DISCOVERED':
-            if (term) term.write(`\x1b[1;36m[Status] ${message}\x1b[0m\r\n`);
+            if (term) term.write(`\x1b[1;36m${studioText(message) || message}\x1b[0m\r\n`);
             break;
         case 'SSH_DISCONNECTED':
             window.updateSshDisconnected(message);
-            if (term) term.write(`\x1b[1;33m[Status] ${message}\x1b[0m\r\n`);
+            if (term) term.write(`\x1b[1;33m${studioText('sshLost')}\x1b[0m\r\n`);
             break;
         case 'SSH_READY':
             updateConnectionStatus(true);
-            if (term) term.write(`\x1b[1;32m[Status] ${message}\x1b[0m\r\n`);
+            if (term) term.write(`\x1b[1;32m${studioText('sshConnected')}\x1b[0m\r\n`);
             break;
         case 'BOOTSTRAPPING':
             updateConnectionStatus(true);
@@ -1108,6 +1250,14 @@ window.updateDeviceState = function (state, progress, message) {
             break;
         case 'ERROR':
             flashBtn.disabled = false;
+            const flashError = document.getElementById('flash-error');
+            if (flashError && (flashContext || activeTab === 'imager-tab' || activeTab === 'credentials-tab')) {
+                flashError.hidden = false;
+                flashError.textContent = `${message} ${studioText('flashErrorAction')}`;
+                if (activeTab === 'imager-tab' || activeTab === 'credentials-tab') {
+                    flashError.scrollIntoView?.({block:'nearest'});
+                }
+            }
 
             // Hide progress container and reset progress fill
             const statusContainerErr = document.getElementById('flash-status-container');
@@ -1194,9 +1344,9 @@ function updateProgress(percent, message, stage = 'FLASHING') {
         // ensure it cannot carry embedded HTML from an unexpected string value.
         const safePct = parseInt(percent, 10);
         if (safePct > 0 && safePct < 100) {
-            textContent.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${stage === 'VERIFYING_IMAGE' ? studioText('verifying') : studioText('writing')} ${safePct}%`;
+            textContent.innerHTML = `<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> ${stage === 'VERIFYING_IMAGE' ? studioText('verifying') : studioText('writing')} ${safePct}%`;
         } else {
-            textContent.innerHTML = `<i class="fa-solid fa-fire"></i> Write`;
+            textContent.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> ${studioText('write')}`;
         }
     }
     if (msg) {
@@ -1491,7 +1641,7 @@ function connectManually() {
     stopFirstBootDiscovery();
     const ip = document.getElementById('manual-ip').value.trim();
     if (!ip) {
-        alert("Please enter a valid IP address or hostname.");
+        alert(studioText('ipRequired'));
         return;
     }
     // Client-side format validation (mirrors backend LOW-02 FIX regex).
@@ -1499,7 +1649,7 @@ function connectManually() {
     // Rejects empty strings and inputs containing dangerous characters.
     const IP_HOST_RE = /^[\w.\-]{1,253}(:\d{1,5})?$/;
     if (!IP_HOST_RE.test(ip)) {
-        alert("Invalid IP address or hostname format. Only letters, digits, dots, hyphens, and an optional :PORT are allowed.");
+        alert(studioText('ipInvalid'));
         return;
     }
 
@@ -1507,7 +1657,7 @@ function connectManually() {
     const btn = document.getElementById('manual-connect-btn');
     if (btn) {
         btn.disabled = true;
-        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Probing...';
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${studioText('ipProbing')}`;
     }
 
     const list = document.getElementById('discovered-device-list');
@@ -1521,7 +1671,7 @@ function connectManually() {
     const probeIcon = document.createElement('i');
     probeIcon.className = 'fa-solid fa-spinner fa-spin';
     probeDiv.appendChild(probeIcon);
-    probeDiv.appendChild(document.createTextNode(` Probing manual IP address ${ip}...`));
+    probeDiv.appendChild(document.createTextNode(' ' + studioText('ipProbeHost').replace('{host}', ip)));
     list.appendChild(probeDiv);
 
     if (window.pywebview && window.pywebview.api) {
@@ -1532,17 +1682,17 @@ function connectManually() {
             } else {
                 list.innerHTML = `
                     <div class="list-empty text-danger">
-                        <i class="fa-solid fa-triangle-exclamation"></i> Manual IP probe failed. Host unresponsive.
+                        <i class="fa-solid fa-triangle-exclamation"></i> ${studioText('ipUnresponsive')}
                     </div>
                 `;
-                alert("IP Probe failed. Target device is not listening on SSH (22) or Moonraker (7125) ports.");
+                alert(studioText('ipProbeFailed'));
             }
         }).catch(err => {
             if (btn) { btn.disabled = false; btn.textContent = studioText('connectTarget'); }
             list.innerHTML = '';
             const emptyDiv = document.createElement('div');
             emptyDiv.className = 'list-empty';
-            emptyDiv.textContent = "Manual probe error: " + err;
+            emptyDiv.textContent = studioText('ipProbeError') + ' ' + err;
             list.appendChild(emptyDiv);
         });
     } else {
@@ -1603,27 +1753,61 @@ function handleLoginInput(data) {
     }
 }
 
-window.restoreSshAfterReconnect = function (result, selection, checkpoint) {
+window.restoreSshAfterReconnect = function (result, selection, checkpoint, waiting = false) {
     if (selection !== powerSelection || !result || result.status !== 'success') return;
-    updateConnectionStatus(true, { newSession: true });
+    if (sshConnected && Number.isInteger(firmwareGeneration) && result.generation < firmwareGeneration) return;
+    updateConnectionStatus(true, { newSession: true, preserveWorkflow: true });
     firmwareGeneration = result.generation;
     applyRemotePowerConfig(result.power_config, selection);
+    flushPendingTerminalData();
     loginState = 'DISCONNECTED';
-    term.write('\r\n\x1b[97mConexión con la Pi recuperada.\x1b[0m\r\n');
-    if (checkpoint && checkpoint.generation === firmwareGeneration && checkpoint.event) {
-        window.updateKaceWorkflowEvent(checkpoint.event, firmwareGeneration);
-        const complete = checkpoint.checkpoint.state === 'COMPLETE';
-        term.write(complete
-            ? '\r\n✅  printer.cfg y los archivos necesarios quedaron instalados y verificados en la Pi.\r\n'
-            : '\r\nLa instalación conserva su progreso, pero falta confirmar el cierre. Ejecutá kace y elegí continuar para completar la verificación.\r\n');
-    } else {
-        term.write('\r\nNo se pudo verificar el estado de la instalación. Ejecutá kace para revisar el progreso.\r\n');
+    term.write(`\r\n\x1b[97m${studioText('recoveryConnected')}\x1b[0m\r\n`);
+    if (restoreConfigurationProjection()) {
+        term.write(`\r\n${workflowText('configurationPending', {})}\r\n`);
+        return;
     }
-    startFirmwareCheckpointWatch();
+    const incomingId = checkpoint?.event?.workflow_id;
+    const activeId = document.getElementById('kace-workflow-tracker')?.dataset.workflowId;
+    // A delayed initial read of a known historical flow cannot replace or
+    // announce completion for the newer workflow already shown in this session.
+    const historical = incomingId && activeId && incomingId !== activeId && kaceWorkflowViews.has(incomingId);
+    if (checkpoint && checkpoint.generation === firmwareGeneration && checkpoint.event && !historical) {
+        window.updateKaceWorkflowEvent(checkpoint.event, firmwareGeneration, !waiting);
+        const view = kaceWorkflowViews.get(checkpoint.event.workflow_id);
+        if (waiting && view && view.state === 'DEPLOYING' && view.sequence === checkpoint.event.sequence) {
+            view.generation = firmwareGeneration;
+            view.connectionLost = false;
+            view.recoveryObserving = true;
+            view.resumePending = false;
+            renderKaceWorkflow(view);
+        }
+        const complete = view ? view.state === 'COMPLETE' : checkpoint.checkpoint?.state === 'COMPLETE';
+        term.write(`\r\n${studioText(complete ? 'recoveryComplete' : view?.recoveryObserving ? 'recoveryWaiting' : 'recoveryPending')}\r\n`);
+    } else {
+        term.write(`\r\n${studioText('recoveryUnavailable')}\r\n`);
+    }
+    startFirmwareCheckpointWatch(true);
+};
+
+window.finishSshRecovery = function (generation, selection, checkpoint) {
+    if (!sshConnected || generation !== firmwareGeneration || selection !== powerSelection ||
+        !checkpoint || checkpoint.generation !== generation || !checkpoint.event) return false;
+    const view = kaceWorkflowViews.get(checkpoint.event.workflow_id);
+    if (!view || view.generation !== generation || view.state === 'DISCARDED') return false;
+    const tracker = document.getElementById('kace-workflow-tracker');
+    if (tracker && tracker.dataset.workflowId !== view.workflowId) return false;
+    window.updateKaceWorkflowEvent(checkpoint.event, generation);
+    const current = kaceWorkflowViews.get(checkpoint.event.workflow_id);
+    current.recoveryObserving = false;
+    current.resumePending = current.state === 'DEPLOYING';
+    renderKaceWorkflow(current);
+    term.write(`\r\n${studioText(current.state === 'COMPLETE' ? 'recoveryComplete' : 'recoveryPending')}\r\n`);
+    return true;
 };
 
 function performSshLogin(username, password) {
-    resetPowerTarget(currentDeviceIp);
+    if (approvedHostSelection !== powerSelection) resetPowerTarget(currentDeviceIp);
+    approvedHostSelection = null;
     const selection = powerSelection;
     const host = currentDeviceIp;
     if (window.pywebview && window.pywebview.api) {
@@ -1644,14 +1828,16 @@ function performSshLogin(username, password) {
 
             if (isSuccess) {
                 connectedUsername = username;
-                term.write("\x1b[1;32m[KACE Workspace] SSH connection established successfully.\x1b[0m\r\n");
+                term.write(`\x1b[1;32m${studioText('sshConnected')}\x1b[0m\r\n`);
                 updateConnectionStatus(true, { newSession: true });
                 firmwareGeneration = Number.isInteger(res.generation) ? res.generation : null;
                 applyRemotePowerConfig(res && res.power_config ? res.power_config : {
                     status: 'error',
                     detail: 'SSH connected but remote power configuration was not returned',
                 }, selection);
+                flushPendingTerminalData();
                 loginState = 'DISCONNECTED';
+                restoreConfigurationProjection();
 
                 // Synchronize terminal dimensions with the remote PTY
                 if (window.pywebview && window.pywebview.api) {
@@ -1665,14 +1851,20 @@ function performSshLogin(username, password) {
                     window.pywebview.api.get_firmware_workflow_checkpoint()
                         .then(result => {
                             if (selection === powerSelection && sshConnected && result && result.event)
-                                window.updateKaceWorkflowEvent(result.event, result.generation);
+                                window.updateKaceWorkflowEvent(result.event, result.generation, true);
                         })
                         .catch(err => console.debug('No firmware workflow checkpoint available:', err));
                 }
+            } else if (res && res.status === 'host_key_confirmation_required' && res.token) {
+                pendingHostKey = { token: res.token, selection, host };
+                term.write(`\r\n\x1b[1;33m${studioText('hostKeyUnknown')}\x1b[0m\r\n`);
+                term.write(`${studioText('hostKeyHost')}: ${res.host}\r\n${studioText('hostKeyAlgorithm')}: ${res.algorithm}\r\n${studioText('hostKeyFingerprint')}: ${res.fingerprint}\r\n`);
+                term.write(`${studioText('hostKeyVerify')}\r\n${studioText('hostKeyPrompt')} `);
+                loginState = 'PROMPTING_HOST_KEY';
+                updateConnectionStatus(false);
             } else if (isHostKeyMismatch) {
-                term.write(`\r\n\x1b[1;33m[SECURITY ALERT] SSH Host Key Mismatch for ${currentDeviceIp}!\x1b[0m\r\n`);
-                term.write("This is normal if you have recently re-flashed the SD card.\r\n");
-                term.write("Do you want to clear the old stored key and trust the new one? (y/n): ");
+                term.write(`\r\n\x1b[1;33m${studioText('hostKeyChanged')}\x1b[0m\r\n`);
+                term.write(`${studioText('hostKeyChangedHelp')}\r\n${studioText('hostKeyClearPrompt')} `);
                 loginState = 'PROMPTING_HOST_KEY_MISMATCH';
                 updateConnectionStatus(false);
             } else {
@@ -1764,7 +1956,7 @@ function initTerminal() {
 
     // Listen for terminal resize events and forward them to the backend SSH session
     term.onResize(size => {
-        if (sshConnected && window.pywebview && window.pywebview.api) {
+        if (sshConnected && terminalShellOpen && window.pywebview && window.pywebview.api) {
             window.pywebview.api.resize_ssh_pty(size.cols, size.rows);
         }
     });
@@ -1849,30 +2041,54 @@ function initTerminal() {
             window.pywebview.api.send_ssh_input(data);
         } else if (loginState === 'PROMPTING_USER' || loginState === 'PROMPTING_PASS') {
             handleLoginInput(data);
+        } else if (loginState === 'PROMPTING_HOST_KEY') {
+            const char = data.toLowerCase();
+            if ((char === 'y' || char === 'n') && pendingHostKey) {
+                const challenge = pendingHostKey;
+                pendingHostKey = null;
+                loginState = 'CONNECTING';
+                term.write(`${char}\r\n`);
+                window.pywebview.api.respond_ssh_host_key(challenge.token, char === 'y').then(accepted => {
+                    if (challenge.selection !== powerSelection || challenge.host !== currentDeviceIp) return;
+                    if (accepted && char === 'y') {
+                        approvedHostSelection = challenge.selection;
+                        term.write(`${studioText('hostKeyAccepted')}\r\n`);
+                    } else {
+                        approvedHostSelection = null;
+                        term.write(`${studioText('hostKeyRejected')}\r\n`);
+                    }
+                    promptTerminalLogin();
+                }).catch(() => {
+                    if (challenge.selection !== powerSelection) return;
+                    approvedHostSelection = null;
+                    term.write(`${studioText('hostKeyRejected')}\r\n`);
+                    promptTerminalLogin();
+                });
+            }
         } else if (loginState === 'PROMPTING_HOST_KEY_MISMATCH') {
             const char = data.toLowerCase();
             if (char === 'y') {
-                term.write("y\r\n[KACE Workspace] Clearing stored host key...\r\n");
+                term.write(`y\r\n[KACE Workspace] ${studioText('hostKeyClearing')}\r\n`);
                 loginState = 'CONNECTING';
                 if (window.pywebview && window.pywebview.api) {
                     window.pywebview.api.clear_stored_host_key(currentDeviceIp)
                         .then((cleared) => {
                             if (!cleared) {
-                                term.write("[KACE Workspace] Could not safely update SSH trust storage. Connection remains blocked.\r\n");
+                                term.write(`[KACE Workspace] ${studioText('hostKeyClearFailed')}\r\n`);
                                 loginState = 'PROMPTING_HOST_KEY_MISMATCH';
                                 return;
                             }
                             promptTerminalLogin();
                         })
                         .catch(() => {
-                            term.write("[KACE Workspace] SSH trust storage failed. Connection remains blocked.\r\n");
+                            term.write(`[KACE Workspace] ${studioText('hostKeyClearFailed')}\r\n`);
                             loginState = 'PROMPTING_HOST_KEY_MISMATCH';
                         });
                 } else {
                     promptTerminalLogin();
                 }
             } else if (char === 'n') {
-                term.write("n\r\n[KACE Workspace] Connection aborted.\r\n");
+                term.write(`n\r\n[KACE Workspace] ${studioText('hostKeyAborted')}\r\n`);
                 promptTerminalLogin();
             }
         } else if (!sshConnected) {
@@ -1908,7 +2124,7 @@ const KACE_INSTALLATION_STEPS = [
 const KACE_FIRMWARE_DEPLOYMENT_STEPS = [
     'Hardware selected',
     'Firmware compiled',
-    'Firmware flashed',
+    'Firmware flashing',
     'MCU verified',
     'Configuration generated',
     'Ready to deploy',
@@ -1918,12 +2134,24 @@ const KACE_FIRMWARE_DEPLOYMENT_STEPS = [
 
 const KACE_TERMINAL_ERRORS = new Set([
     'ABORTED', 'CANCELLED', 'FAILED_FLASH', 'FAILED_MONITOR', 'FAILED_UPLOAD',
-    'CONFIG_ERROR', 'FAILED_PRECONDITION', 'TIMEOUT',
+    'CONFIG_ERROR', 'FAILED_PRECONDITION', 'TIMEOUT', 'FAILED',
+]);
+
+// Presentation boundary for the validated delivery fallback, not a firmware
+// decision engine. Delivery alone never proves that installation completed.
+const KACE_MANIFEST_STATES = new Set([
+    'ARTIFACT_READY', 'MEDIA_PREPARED', 'ACTION_REQUIRED', 'FLASHED', 'CANCELLED', 'FAILED_FLASH',
 ]);
 
 const kaceWorkflowViews = new Map();
 
 function kaceWorkflowDefinition(kind) {
+    if (kind === 'configuration') return {
+        steps: ['configurationPrepare', 'configurationReview', 'configurationActivate', 'configurationComplete'],
+        positions: {PREPARING: [-1, 0], PREFLIGHT: [-1, 0], REVIEWING: [0, 1], SNAPSHOT: [0, 1], BACKUP: [0, 1],
+            APPLYING_CONFIG: [1, 2], VERIFYING_UPLOAD: [1, 2], FIRMWARE_RESTART: [1, 2],
+            WAITING_MOONRAKER: [1, 2], VERIFYING_CONFIG: [1, 2], DONE: [2, 3], COMPLETE: [3, -1]},
+    };
     if (kind === 'firmware_deployment') {
         return {
             steps: KACE_FIRMWARE_DEPLOYMENT_STEPS,
@@ -1992,23 +2220,56 @@ function kaceWorkflowPosition(view, state) {
 }
 
 function renderKaceWorkflow(view) {
+    // A historical installation COMPLETE must never replace an unresolved new
+    // configuration after a poll or SSH reconnection.
+    if (configurationOperation?.selection === powerSelection && view.kind !== 'configuration') return;
     const tracker = document.getElementById('kace-workflow-tracker');
     const title = document.getElementById('kace-workflow-title');
     const status = document.getElementById('kace-workflow-status');
     const steps = document.getElementById('kace-workflow-steps');
     const detail = document.getElementById('kace-workflow-detail');
     const downloadButton = document.getElementById('kace-firmware-download');
+    const configurationButton = document.getElementById('kace-configuration-download');
+    const configurationStatus = document.getElementById('kace-configuration-download-status');
     if (!tracker || !title || !status || !steps || !detail) return;
+    // KACE archives its checkpoint before announcing an explicit new flow.
+    // Preserve that old identity/cursor, but stop presenting its prior failure.
+    if (view.state === 'DISCARDED') {
+        if (tracker.dataset.workflowId === view.workflowId) {
+            tracker.style.display = 'none';
+            if (downloadButton) {
+                downloadButton.style.display = 'none';
+                downloadButton.dataset.remotePath = '';
+                downloadButton.disabled = true;
+            }
+            if (configurationButton) {
+                configurationButton.style.display = 'none';
+                configurationButton.dataset.workflowId = '';
+                configurationButton.disabled = true;
+            }
+            const resume = document.getElementById('kace-resume-installation');
+            if (resume) { resume.style.display = 'none'; resume.disabled = true; resume.dataset.workflowId = ''; }
+            if (configurationStatus) configurationStatus.hidden = true;
+            setTimeout(() => { if (fitAddon) fitAddon.fit(); }, 0);
+        }
+        return;
+    }
+    // A new KACE identity starts with its own compact presentation. Keep prior
+    // views for recovery; opening their history must not expand the next flow.
+    if (tracker.dataset.workflowId !== view.workflowId) {
+        const historyPanel = document.getElementById('kace-workflow-history');
+        if (historyPanel) historyPanel.open = false;
+    }
     tracker.dataset.workflowId = view.workflowId;
 
-    const isDone = view.state === 'DONE' || view.state === 'COMPLETE';
+    const isDone = view.state === 'COMPLETE' || (view.kind !== 'configuration' && view.state === 'DONE');
     const isActionRequired = view.kind === 'firmware_deployment' &&
         [
             'COMPILE_REQUIRED', 'ARTIFACT_READY', 'AWAITING_USER_ACTION',
             'MEDIA_PREPARED', 'AWAITING_FLASH', 'ACTION_REQUIRED', 'READY_TO_DEPLOY',
         ].includes(view.state);
-    const isRecovery = !isDone && Boolean(view.data && view.data.last_error);
-    const isError = KACE_TERMINAL_ERRORS.has(view.state) || isRecovery || Boolean(view.bootstrapFailed);
+    const isRecovery = !isDone && Boolean(view.resumePending || (view.data && view.data.last_error));
+    const isError = KACE_TERMINAL_ERRORS.has(view.state) || Boolean(view.data && view.data.last_error) || Boolean(view.bootstrapFailed);
     const positionState = isError ? (view.progressState || view.state) : view.state;
     const definition = kaceWorkflowDefinition(view.kind);
     let [completedThrough, currentIndex] = kaceWorkflowPosition(view, positionState);
@@ -2016,16 +2277,20 @@ function renderKaceWorkflow(view) {
 
     tracker.style.display = 'block';
     tracker.classList.toggle('success', isDone);
-    tracker.classList.toggle('action-required', isActionRequired);
+    tracker.classList.toggle('action-required', isActionRequired || isRecovery);
     tracker.classList.toggle('error', isError);
     const method = view.data && typeof view.data.method === 'string' ? view.data.method : '';
     title.textContent = view.kind === 'firmware_deployment'
         ? `Firmware deployment${method ? ` · ${method}` : ''}`
         : `Installation ${view.workflowId.slice(0, 8)}`;
-    status.textContent = workflowText(isDone ? 'completed' : isRecovery ? 'recovery' : isError ? 'failed' : isActionRequired ? 'action' : 'running', view);
+    status.textContent = workflowText(isDone ? 'completed' : isError ? (isRecovery ? 'recovery' : 'failed') : view.connectionLost ? 'disconnected' : view.recoveryObserving ? 'observing' : isRecovery ? 'recovery' : isActionRequired ? 'action' : 'running', view);
 
     title.textContent = workflowText('title', view);
-    const detailLines = [workflowText(isDone ? 'completeDetail' : isRecovery ? 'recoveryDetail' : isError ? 'failedDetail' : 'continueDetail', view)];
+    const detailLines = [workflowText(isDone ? 'completeDetail' : view.connectionLost ? 'disconnectedDetail' : view.recoveryObserving ? 'observingDetail' : view.resumePending ? 'resumeDetail' : isRecovery ? 'recoveryDetail' : isError ? 'failedDetail' : 'continueDetail', view)];
+    const current = document.getElementById('kace-workflow-current');
+    if (current) current.textContent = workflowText(`phase_${view.state}`, view) || workflowStep(definition.steps[currentIndex < 0 ? definition.steps.length - 1 : currentIndex], view);
+    const history = document.getElementById('kace-workflow-history-label');
+    if (history) history.textContent = workflowText('history', view);
     const advanced = document.getElementById('kace-workflow-advanced');
     if (advanced) advanced.textContent = [view.detail, view.data && view.data.last_error,
         view.data && `Final filename: ${view.data.final_filename || ''}`,
@@ -2035,15 +2300,83 @@ function renderKaceWorkflow(view) {
         view.data && JSON.stringify(view.data.instructions || []),
     ].filter(Boolean).join('\n');
     detail.textContent = detailLines.join('\n');
+    // Ordinary progress is already described by the current stage and terminal.
+    // Keep extra space only for actionable recovery, disconnection or completion.
+    detail.hidden = !(isDone || view.connectionLost || view.recoveryObserving || isRecovery || isError);
     const downloadablePath = view.kind === 'firmware_deployment' && view.data &&
+        (view.origin !== 'manifest' || view.data.download_available === true) &&
         ['ARTIFACT_READY', 'AWAITING_FLASH', 'VERIFYING_MCU', 'ACTION_REQUIRED', 'MEDIA_PREPARED', 'AWAITING_USER_ACTION'].includes(view.state) &&
         typeof view.data.staged_path === 'string' ? view.data.staged_path : '';
     if (downloadButton) {
+        if (downloadButton.dataset.workflowId !== view.workflowId ||
+            downloadButton.dataset.sequence !== String(view.sequence) ||
+            downloadButton.dataset.generation !== String(view.generation)) {
+            downloadButton.dataset.busy = '';
+            const status = document.getElementById('kace-firmware-download-status');
+            if (status) status.hidden = true;
+        }
         downloadButton.style.display = downloadablePath ? 'inline-flex' : 'none';
         downloadButton.textContent = studioText('download', selectedStudioLanguage || (view.data && view.data.language));
         downloadButton.dataset.remotePath = downloadablePath;
+        downloadButton.dataset.workflowId = view.workflowId;
+        downloadButton.dataset.sequence = String(view.sequence);
         downloadButton.dataset.generation = Number.isInteger(view.generation) ? String(view.generation) : '';
-        downloadButton.disabled = !Number.isInteger(view.generation) || view.generation !== firmwareGeneration;
+        downloadButton.disabled = !downloadablePath || downloadButton.dataset.busy === '1' || !sshConnected ||
+            Boolean(view.connectionLost) || !Number.isInteger(view.generation) || view.generation !== firmwareGeneration;
+    }
+    if (configurationButton) {
+        const available = view.kind === 'firmware_deployment' && view.data &&
+            view.data.configuration_download_available === true &&
+            ['CONFIG_GENERATED', 'READY_TO_DEPLOY', 'DEPLOYING', 'COMPLETE'].includes(view.state);
+        if (configurationButton.dataset.workflowId !== view.workflowId || configurationButton.dataset.sequence !== String(view.sequence)) {
+            configurationButton.dataset.busy = '';
+            if (configurationStatus) configurationStatus.hidden = true;
+        }
+        configurationButton.style.display = available ? 'inline-flex' : 'none';
+        configurationButton.textContent = studioText('configurationDownload');
+        configurationButton.title = studioText('configurationDownloadHint');
+        configurationButton.dataset.workflowId = available ? view.workflowId : '';
+        configurationButton.dataset.sequence = String(view.sequence);
+        configurationButton.dataset.generation = Number.isInteger(view.generation) ? String(view.generation) : '';
+        configurationButton.disabled = configurationButton.dataset.busy === '1' || !sshConnected || Boolean(view.connectionLost) ||
+            !Number.isInteger(view.generation) || view.generation !== firmwareGeneration;
+    }
+
+    const resumeStatus = document.getElementById('kace-resume-status');
+    if (resumeStatus && (isDone || view.connectionLost || resumeStatus.dataset.workflowId !== view.workflowId)) resumeStatus.hidden = true;
+    const resumeButton = document.getElementById('kace-resume-installation');
+    if (resumeButton) {
+        const available = !isDone && (isRecovery || view.resumeAvailable) && view.kind === 'firmware_deployment' &&
+            view.data?.firmware_authority === 'durable_checkpoint';
+        resumeButton.style.display = available ? 'inline-flex' : 'none';
+        resumeButton.textContent = workflowText('resumeAction', view);
+        resumeButton.dataset.workflowId = available ? view.workflowId : '';
+        resumeButton.disabled = !available || bootstrapActive || !sshConnected || !terminalShellOpen ||
+            Boolean(view.connectionLost || view.recoveryObserving) || view.generation !== firmwareGeneration;
+    }
+
+    const newConfiguration = document.getElementById('kace-new-configuration');
+    if (newConfiguration) {
+        const pending = view.kind === 'configuration' && configurationOperation?.operationId && !isDone;
+        const available = pending || (view.kind === 'firmware_deployment' && view.state === 'COMPLETE' &&
+            view.data?.firmware_authority === 'durable_checkpoint');
+        newConfiguration.style.display = available ? 'inline-flex' : 'none';
+        newConfiguration.textContent = workflowText(pending ? 'configurationResume' : 'configurationAction', view);
+        newConfiguration.title = workflowText('configurationHint', view);
+        newConfiguration.dataset.workflowId = available ? view.workflowId : '';
+        newConfiguration.disabled = !available || bootstrapActive || !sshConnected || !terminalShellOpen ||
+            (!pending && (Boolean(view.connectionLost) || view.generation !== firmwareGeneration));
+    }
+
+    const discoverConfiguration = document.getElementById('kace-discover-configurations');
+    if (discoverConfiguration) {
+        const available = view.kind === 'firmware_deployment' && view.state === 'COMPLETE' &&
+            view.data?.firmware_authority === 'durable_checkpoint';
+        discoverConfiguration.style.display = available ? 'inline-flex' : 'none';
+        discoverConfiguration.textContent = studioText('configurationDiscover');
+        discoverConfiguration.dataset.workflowId = available ? view.workflowId : '';
+        discoverConfiguration.disabled = !available || bootstrapActive || !sshConnected ||
+            Boolean(view.connectionLost) || view.generation !== firmwareGeneration || Boolean(configurationRecovery?.loading);
     }
 
     steps.replaceChildren();
@@ -2068,30 +2401,58 @@ function renderKaceWorkflow(view) {
 }
 
 let firmwareGeneration = null;
-window.updateKaceWorkflowEvent = function (event, generation = null) {
+let configurationOperation = null;
+window.updateKaceWorkflowEvent = function (event, generation = null, resumed = false, origin = 'event') {
     if (!event || typeof event !== 'object') return false;
     if (generation !== null && generation !== firmwareGeneration) return false;
     const workflowId = event.workflow_id;
     const sequence = event.sequence;
     const state = event.state;
     const schema = event.schema;
+    if (event.workflow_kind === 'configuration') {
+        if (!configurationOperation || configurationOperation.selection !== powerSelection ||
+            (configurationOperation.operationId && workflowId !== 'configuration-' + configurationOperation.operationId)) return false;
+        if (!/^configuration-[0-9a-f]{32}$/.test(workflowId)) return false;
+        configurationOperation.operationId = workflowId.slice('configuration-'.length);
+    }
     if ((schema !== 1 && schema !== 2) ||
         (schema === 2 && event.workflow_kind !== 'firmware_deployment') ||
         typeof workflowId !== 'string' || !workflowId ||
         !Number.isInteger(sequence) || sequence < 1 ||
         typeof state !== 'string' || !state) return false;
+    if (origin === 'manifest' && !KACE_MANIFEST_STATES.has(state)) return false;
 
     const previous = kaceWorkflowViews.get(workflowId);
-    if (previous && sequence <= previous.sequence) return false;
+    // A late poll/manifest response cannot revive an explicitly archived flow.
+    if (previous && previous.state === 'DISCARDED') return false;
+    if (origin === 'manifest' && Array.from(kaceWorkflowViews.values()).some(view =>
+        view.generation === generation && view.kind === 'firmware_deployment' && view.origin !== 'manifest')) return false;
+    const replacesManifest = previous && previous.origin === 'manifest' && origin !== 'manifest';
+    if (previous && !replacesManifest && sequence <= previous.sequence) {
+        if (resumed && sequence === previous.sequence && previous.state === state &&
+            (previous.generation !== generation || (state === 'DEPLOYING' && !previous.resumePending))) {
+            previous.generation = generation;
+            previous.connectionLost = false;
+            previous.resumePending = state === 'DEPLOYING';
+            previous.resumeAvailable = true;
+            renderKaceWorkflow(previous);
+            return true;
+        }
+        return false;
+    }
     const view = {
         generation,
+        origin,
+        recoveryObserving: state === 'DEPLOYING' && Boolean(previous && previous.recoveryObserving),
+        resumeAvailable: Boolean(resumed),
+        resumePending: state === 'DEPLOYING' && (resumed || Boolean(previous && previous.resumePending)),
         workflowId,
         sequence,
         state,
         kind: typeof event.workflow_kind === 'string'
             ? event.workflow_kind
             : (previous ? previous.kind : 'installation'),
-        data: Object.assign({}, previous ? previous.data : null,
+        data: Object.assign({}, previous && !replacesManifest ? previous.data : null,
             event.data && typeof event.data === 'object' ? event.data : null),
         detail: typeof event.detail === 'string' ? event.detail : '',
         progressState: KACE_TERMINAL_ERRORS.has(state)
@@ -2099,22 +2460,24 @@ window.updateKaceWorkflowEvent = function (event, generation = null) {
             : state,
     };
     kaceWorkflowViews.set(workflowId, view);
+    if (view.kind === 'configuration' && configurationOperation) configurationOperation.view = view;
     renderKaceWorkflow(view);
     return true;
 };
 
 function restoreKaceDeploymentManifest(manifest) {
     if (!manifest || typeof manifest !== 'object' ||
+        !sshConnected || !Number.isInteger(manifest.generation) || manifest.generation !== firmwareGeneration ||
         manifest.workflow_kind !== 'firmware_deployment' ||
+        !KACE_MANIFEST_STATES.has(manifest.state) ||
         !manifest.deployment || typeof manifest.deployment !== 'object') return false;
     const deployment = manifest.deployment;
     return window.updateKaceWorkflowEvent({
         schema: 2,
         workflow_kind: 'firmware_deployment',
-        workflow_id: manifest.workflow_id || deployment.deployment_id,
-        sequence: Number.isInteger(manifest.sequence) && manifest.sequence > 0
-            ? manifest.sequence : 1,
-        state: typeof manifest.state === 'string' ? manifest.state : 'ARTIFACT_READY',
+        workflow_id: manifest.workflow_id,
+        sequence: manifest.sequence,
+        state: manifest.state,
         detail: manifest.result && typeof manifest.result.detail === 'string'
             ? manifest.result.detail
             : `${deployment.final_filename || 'Firmware'} is ready`,
@@ -2122,22 +2485,73 @@ function restoreKaceDeploymentManifest(manifest) {
             method: deployment.method,
             final_filename: deployment.final_filename,
             staged_path: deployment.staged_path,
+            download_available: manifest.download_available === true,
             instructions: deployment.instructions,
             automation: deployment.automation,
         },
-    }, manifest.generation);
+    }, manifest.generation, false, 'manifest');
 }
 
 window.downloadKaceFirmwareArtifact = function () {
     const button = document.getElementById('kace-firmware-download');
     const remotePath = button ? button.dataset.remotePath : '';
     const generation = button && button.dataset.generation ? Number(button.dataset.generation) : null;
-    if (!remotePath || !sshConnected || !Number.isInteger(generation) || generation !== firmwareGeneration || !window.pywebview || !window.pywebview.api) return false;
+    const workflow = button?.dataset.workflowId;
+    const sequence = Number(button?.dataset.sequence);
+    if (button?.disabled || !workflow || !Number.isInteger(sequence) || sequence < 1 || !remotePath ||
+        !sshConnected || !Number.isInteger(generation) || generation !== firmwareGeneration ||
+        !window.pywebview?.api?.download_kace_firmware) return false;
     button.disabled = true;
-    window.pywebview.api.download_file(remotePath, generation)
-        .catch(err => console.error('Firmware download failed:', err))
+    button.dataset.busy = '1';
+    function finished(success) {
+        if (!sshConnected || firmwareGeneration !== generation || button.dataset.generation !== String(generation) ||
+            button.dataset.workflowId !== workflow || button.dataset.sequence !== String(sequence) ||
+            button.dataset.remotePath !== remotePath) return;
+        button.dataset.busy = '';
+        button.disabled = false;
+        const status = document.getElementById('kace-firmware-download-status');
+        if (status) {
+            status.textContent = studioText(success ? 'fileDownloaded' : 'firmwareDownloadIncomplete');
+            status.hidden = false;
+        }
+    }
+    window.pywebview.api.download_kace_firmware(workflow, sequence, generation, remotePath)
+        .then(finished, () => finished(false));
+    return true;
+};
+
+window.downloadKaceConfiguration = function () {
+    const button = document.getElementById('kace-configuration-download');
+    const message = document.getElementById('kace-configuration-download-status');
+    const workflowId = button && button.dataset.workflowId;
+    const generation = button && button.dataset.generation ? Number(button.dataset.generation) : null;
+    const sequence = button && button.dataset.sequence ? Number(button.dataset.sequence) : null;
+    if (!workflowId || button.disabled || !sshConnected || !Number.isInteger(sequence) ||
+        !Number.isInteger(generation) || generation !== firmwareGeneration || !window.pywebview || !window.pywebview.api) return false;
+    const current = () => sshConnected && generation === firmwareGeneration &&
+        button.dataset.generation === String(generation) && button.dataset.workflowId === workflowId &&
+        button.dataset.sequence === String(sequence);
+    const show = key => {
+        if (message && current()) {
+            message.hidden = !key;
+            message.textContent = key ? studioText(key) : '';
+        }
+    };
+    button.dataset.busy = '1';
+    button.disabled = true;
+    show('configurationDownloadSaving');
+    window.pywebview.api.download_kace_configuration(workflowId, sequence, generation)
+        .then(result => {
+            if (result && result.status === 'success') show('configurationDownloadSuccess');
+            else if (result && result.status === 'cancelled') show('');
+            else show(result && result.code === 'configurationDownloadChanged' ? result.code : 'configurationDownloadFailed');
+        })
+        .catch(() => show('configurationDownloadFailed'))
         .finally(() => {
-            if (firmwareGeneration === generation && button.dataset.generation === String(generation)) button.disabled = false;
+            if (current()) {
+                button.dataset.busy = '';
+                button.disabled = false;
+            }
         });
     return true;
 };
@@ -2169,7 +2583,8 @@ function setBootstrapStage(stageId) {
 
     const label = document.getElementById('bootstrap-stage-label');
     if (label) {
-        label.textContent = BOOTSTRAP_STAGES[idx].label + '...';
+        label.dataset.uiText = `stage_${stageId}`;
+        label.textContent = studioText(label.dataset.uiText);
     }
 
     // Mark all previous stages as completed, current as active
@@ -2187,27 +2602,31 @@ function setBootstrapStage(stageId) {
     // Also update the old connection-subtitle for backwards compatibility
     const connSubtitle = document.getElementById('connection-subtitle');
     if (connSubtitle) {
-        connSubtitle.innerHTML = `<i class="fa-solid fa-spinner fa-spin" style="color:var(--primary-color)"></i> <span style="color:var(--primary-color);font-weight:600"> ${BOOTSTRAP_STAGES[idx].label}...</span>`;
+        connSubtitle.dataset.uiText = `stage_${stageId}`;
+        connSubtitle.textContent = studioText(connSubtitle.dataset.uiText);
     }
 }
 
 function completeBootstrapSuccess(message, context) {
     bootstrapActive = false;
+    refreshVisibleKaceWorkflow();
     BOOTSTRAP_STAGES.forEach(stage => {
         const el = document.getElementById('bstage-' + stage.id);
         if (el) { el.classList.remove('active'); el.classList.add('done'); }
     });
     const label = document.getElementById('bootstrap-stage-label');
-    if (label) label.textContent = '✔ Bootstrap complete!';
+    if (label) { label.dataset.uiText = 'bootstrapComplete'; label.textContent = studioText('bootstrapComplete'); }
     const connSubtitle = document.getElementById('connection-subtitle');
     if (connSubtitle) {
-        connSubtitle.innerHTML = '<i class="fa-solid fa-circle-check" style="color:var(--success-color)"></i> <span style="color:var(--success-color);font-weight:600"> Bootstrap and KACE wizard completed successfully.</span>';
+        connSubtitle.dataset.uiText = 'bootstrapComplete';
+        connSubtitle.textContent = studioText('bootstrapComplete');
     }
     window.updateDeviceState('BOOTSTRAPPED', 100, message || 'Bootstrap completed successfully.');
     if (window.pywebview && window.pywebview.api) {
         refreshRemotePowerConfig(context);
     }
     setTimeout(() => {
+        if (!currentSshContext(context)) return;
         const tracker = document.getElementById('bootstrap-progress-tracker');
         if (tracker && tracker.style.display !== 'none') {
             tracker.style.display = 'none';
@@ -2221,9 +2640,10 @@ function completeBootstrapTerminal(state, message) {
     bootstrapFailureHandled = true;
     const isCancelled = state === 'BOOTSTRAP_CANCELLED';
     const label = document.getElementById('bootstrap-stage-label');
-    if (label) label.textContent = `${isCancelled ? '⚠' : '✖'} ${message}`;
+    if (label) { delete label.dataset.uiText; label.textContent = `${isCancelled ? '⚠' : '✖'} ${message}`; }
     const connSubtitle = document.getElementById('connection-subtitle');
     if (connSubtitle) {
+        delete connSubtitle.dataset.uiText;
         connSubtitle.textContent = message;
         connSubtitle.style.color = isCancelled
             ? 'var(--warning-color)'
@@ -2232,13 +2652,30 @@ function completeBootstrapTerminal(state, message) {
     const bootstrapBtn = document.getElementById('bootstrap-btn');
     if (bootstrapBtn) bootstrapBtn.disabled = !sshConnected || state === 'BOOTSTRAP_INTERRUPTED';
     window.updateDeviceState(state, 0, message);
+    const resumeStatus = document.getElementById('kace-resume-status');
+    if (resumeStatus) resumeStatus.hidden = true;
+    const activeId = document.getElementById('kace-workflow-tracker')?.dataset.workflowId;
+    const view = kaceWorkflowViews.get(activeId);
+    if (view && view.data?.firmware_authority === 'durable_checkpoint') {
+        view.resumeAvailable = true;
+        renderKaceWorkflow(view);
+    }
+}
+
+function refreshVisibleKaceWorkflow() {
+    const id = document.getElementById('kace-workflow-tracker')?.dataset.workflowId;
+    const view = kaceWorkflowViews.get(id);
+    if (view) renderKaceWorkflow(view);
 }
 
 window.updateBootstrapEvent = function (event, context) {
+    if (!currentSshContext(context)) return false;
     if (!event || event.protocol !== 'kace-bootstrap/v1') return false;
     const workflowId = event.workflow_id;
     const sequence = event.sequence;
     const eventName = event.event;
+    if (configurationOperation?.selection === powerSelection &&
+        (!event.operation_id || (configurationOperation.operationId && event.operation_id !== configurationOperation.operationId))) return false;
     if (typeof workflowId !== 'string' || !workflowId ||
         !Number.isInteger(sequence) || sequence < 1 ||
         typeof eventName !== 'string') return false;
@@ -2248,31 +2685,54 @@ window.updateBootstrapEvent = function (event, context) {
     bootstrapAuthoritativeSeen = true;
 
     if (eventName === 'workflow_started') {
+        if (event.code === 'CONFIGURATION_STARTED' && configurationOperation?.selection === powerSelection) {
+            configurationOperation.operationId = event.operation_id;
+        }
         bootstrapActive = true;
+        refreshVisibleKaceWorkflow();
         const bootstrapBtn = document.getElementById('bootstrap-btn');
         if (bootstrapBtn) bootstrapBtn.disabled = true;
         return true;
     }
     if (eventName === 'stage_started') {
         bootstrapActive = true;
+        refreshVisibleKaceWorkflow();
         setBootstrapStage(event.stage);
         return true;
     }
     if (eventName === 'workflow_succeeded') {
+        if (event.code === 'CONFIGURATION_COMPLETE') {
+            if (!configurationOperation || event.operation_id !== configurationOperation.operationId) return false;
+            bootstrapActive = false;
+            refreshVisibleKaceWorkflow();
+            const label = document.getElementById('bootstrap-stage-label');
+            if (label) { delete label.dataset.uiText; label.textContent = workflowText('configurationComplete', {}); }
+            return true;
+        }
         completeBootstrapSuccess('Bootstrap and KACE wizard completed successfully.', context);
         return true;
     }
     if (eventName === 'workflow_cancelled') {
+        if (event.code === 'CONFIGURATION_PENDING') {
+            completeBootstrapTerminal('BOOTSTRAP_CANCELLED', workflowText('configurationPending', {}));
+            const view = kaceWorkflowViews.get('configuration-' + configurationOperation?.operationId);
+            if (view) renderKaceWorkflow(view);
+            return true;
+        }
         const pendingActivation = ['PENDING_ACTIVATION', 'RECOVERY_AVAILABLE'].includes(event.code);
         completeBootstrapTerminal(
             'BOOTSTRAP_CANCELLED',
-            pendingActivation
+            event.code === 'RECOVERY_PENDING'
+                ? workflowText('resumeIncomplete', {})
+                : pendingActivation
                 ? 'Installation is prepared and pending operator activation.'
                 : 'Installation cancelled safely. No configuration changes were applied.',
         );
         return true;
     }
     if (eventName === 'workflow_failed') {
+        if (event.operation_id && configurationOperation?.selection === powerSelection &&
+            !kaceWorkflowViews.has('configuration-' + event.operation_id)) configurationOperation = null;
         kaceWorkflowViews.forEach(view => { if (!['COMPLETE', 'DONE'].includes(view.state)) { view.bootstrapFailed = true; renderKaceWorkflow(view); } });
         completeBootstrapTerminal(
             'BOOTSTRAP_FAILED',
@@ -2283,12 +2743,27 @@ window.updateBootstrapEvent = function (event, context) {
     return false;
 };
 
-window.updateBootstrapInterrupted = function (workflowId, reason) {
+window.updateBootstrapInterrupted = function (workflowId, reason, context) {
+    if (!currentSshContext(context)) return false;
     bootstrapAuthoritativeSeen = true;
     completeBootstrapTerminal(
         'BOOTSTRAP_INTERRUPTED',
         reason || `Bootstrap ${workflowId || ''} was interrupted.`,
     );
+    return true;
+};
+
+window.updateTerminalClosed = function (generation) {
+    if (Number.isInteger(generation) && firmwareGeneration === null) {
+        pendingTerminalClosedGeneration = Math.max(pendingTerminalClosedGeneration ?? -1, generation);
+        return false;
+    }
+    if (!sshConnected || generation !== firmwareGeneration) return false;
+    terminalShellOpen = false;
+    refreshVisibleKaceWorkflow();
+    const subtitle = document.getElementById('connection-subtitle');
+    if (subtitle) { subtitle.dataset.uiText = 'terminalClosed'; subtitle.textContent = studioText('terminalClosed'); }
+    if (term) term.write(`\r\n${studioText('terminalClosed')}\r\n`);
     return true;
 };
 
@@ -2302,25 +2777,34 @@ window.updateSshDisconnected = function (reason, expected) {
     powerAuthorityRequest++;
     powerContext = null;
     remotePowerAuthority = null;
-    const message = reason || (expected
-        ? 'SSH disconnected while restart verification was pending. Host status is unknown; reconnect to continue.'
-        : 'SSH was lost unexpectedly. Host status is unknown; reconnect to resume the saved checkpoint.');
-    renderPrinterPower({ available: false, status: 'error', detail: message });
+    const message = studioText('sshLost');
+    renderPrinterPower({ available: false, status: 'unknown', detailKey: 'powerUnknownHint' });
+    for (const view of kaceWorkflowViews.values()) view.connectionLost = true;
+    const tracker = document.getElementById('kace-workflow-tracker');
+    const view = kaceWorkflowViews.get(tracker?.dataset.workflowId);
+    if (view) renderKaceWorkflow(view);
     const accessButton = document.getElementById('authorize-moonraker-btn');
     if (accessButton) accessButton.disabled = true;
     const firmwareDownload = document.getElementById('kace-firmware-download');
     if (firmwareDownload) firmwareDownload.disabled = true;
+    const configurationDownload = document.getElementById('kace-configuration-download');
+    if (configurationDownload) configurationDownload.disabled = true;
+    const configurationStatus = document.getElementById('kace-configuration-download-status');
+    if (configurationStatus) configurationStatus.hidden = true;
     const label = document.getElementById('bootstrap-stage-label');
-    if (label) label.textContent = `⚠ ${message}`;
+    if (label) { label.dataset.uiText = 'sshLost'; label.textContent = message; }
     const connSubtitle = document.getElementById('connection-subtitle');
     if (connSubtitle) {
         connSubtitle.textContent = message;
+        connSubtitle.dataset.uiText = 'sshLost';
+        connSubtitle.title = reason || '';
         connSubtitle.style.color = 'var(--warning-color)';
     }
     return true;
 };
 
-window.updateBootstrapDisconnected = function (workflowId, reason, expected) {
+window.updateBootstrapDisconnected = function (workflowId, reason, expected, context) {
+    if (!currentSshContext(context)) return false;
     window.updateSshDisconnected(reason, expected);
     window.updateDeviceState('BOOTSTRAP_RECOVERABLE', 0, reason);
     return true;
@@ -2358,11 +2842,37 @@ function parseBootstrapProgress(data, context) {
 
 // Push data from Python SSH output stream into xterm terminal
 window.writeTerminalData = function (data, context) {
+    if (!currentSshContext(context)) {
+        // The stream can precede the login Promise. Defer display and parsing
+        // until its authenticated generation is known; never replay another login.
+        if (firmwareGeneration === null && context &&
+            context.selection === powerSelection && context.host === currentDeviceIp.trim().toLowerCase() &&
+            Number.isInteger(context.session)) {
+            const previousGeneration = pendingTerminalData[0]?.context.session;
+            if (previousGeneration !== undefined && context.session < previousGeneration) return false;
+            if (previousGeneration !== undefined && context.session > previousGeneration) pendingTerminalData = [];
+            if (pendingTerminalData.length < 256) {
+                pendingTerminalData.push({data, context: {...context}});
+                return true;
+            }
+        }
+        return false;
+    }
     if (term) {
         term.write(data);
     }
     parseBootstrapProgress(data, context);
+    return true;
 };
+
+function flushPendingTerminalData() {
+    const buffered = pendingTerminalData;
+    const closedGeneration = pendingTerminalClosedGeneration;
+    pendingTerminalData = [];
+    pendingTerminalClosedGeneration = null;
+    buffered.forEach(item => window.writeTerminalData(item.data, item.context));
+    if (closedGeneration !== null) window.updateTerminalClosed(closedGeneration);
+}
 
 function updateConnectionStatus(connected, { newSession = false, preserveWorkflow = false } = {}) {
     // Status notifications (SSH_READY / BOOTSTRAPPING) describe the current
@@ -2370,27 +2880,46 @@ function updateConnectionStatus(connected, { newSession = false, preserveWorkflo
     const sessionChanged = !connected || !sshConnected || newSession;
     if (sessionChanged) {
         firmwareGeneration = null;
+        bootstrapBuffer = '';
+        bootstrapAuthoritativeSeen = false;
+        bootstrapFailureHandled = false;
+        bootstrapEventCursors.clear();
+        lastBootstrapStageIdx = -1;
+        if (!connected) {
+            pendingTerminalData = [];
+            pendingTerminalClosedGeneration = null;
+        }
         if (!preserveWorkflow) kaceWorkflowViews.clear();
         sftpRequestSequence++;
         sftpGeneration = null;
         clearSftpSelection();
     }
     sshConnected = connected;
+    if (sessionChanged) terminalShellOpen = connected;
     const bootstrapBtn = document.getElementById('bootstrap-btn');
     const disconnectBtn = document.getElementById('disconnect-btn');
     const connTitle = document.getElementById('connection-title');
     const connSubtitle = document.getElementById('connection-subtitle');
+    delete connSubtitle.dataset.uiText;
+    connSubtitle.title = '';
 
     if (connected) {
         bootstrapBtn.disabled = bootstrapActive;
         disconnectBtn.style.display = 'block';
-        connTitle.textContent = `SSH Workspace — Connected`;
-        connSubtitle.textContent = `Active session: ${connectedUsername}@${currentDeviceName} (${currentDeviceIp})`;
+        connTitle.dataset.uiText = 'sshConnected';
+        connTitle.textContent = studioText('sshConnected');
+        connSubtitle.textContent = `${connectedUsername}@${currentDeviceName} (${currentDeviceIp})`;
+        if (sessionChanged && !bootstrapActive) {
+            const stageLabel = document.getElementById('bootstrap-stage-label');
+            if (stageLabel) { stageLabel.dataset.uiText = 'recoveryConnected'; stageLabel.textContent = studioText('recoveryConnected'); }
+        }
     } else {
         bootstrapBtn.disabled = true;
         disconnectBtn.style.display = 'none';
-        connTitle.textContent = `SSH Session: Disconnected`;
-        connSubtitle.textContent = `No active session. Select a device in the Discovery tab to connect.`;
+        connTitle.dataset.uiText = 'sshDisconnected';
+        connTitle.textContent = studioText('sshDisconnected');
+        connSubtitle.dataset.uiText = 'sshConnectHint';
+        connSubtitle.textContent = studioText('sshConnectHint');
 
         // Hide the progress tracker and resize terminal
         const tracker = document.getElementById('bootstrap-progress-tracker');
@@ -2406,25 +2935,37 @@ function updateConnectionStatus(connected, { newSession = false, preserveWorkflo
 }
 
 function renderPrinterPower(result) {
+    const emergency = document.getElementById('printer-emergency-btn');
+    if (emergency) emergency.disabled = !currentPowerContext(powerContext) || emergencyStopRequestActive;
     const button = document.getElementById('printer-power-btn');
     const stateLabel = document.getElementById('printer-power-state');
     if (!button || !stateLabel) return;
 
-    const validStates = ['on', 'off', 'init', 'error', 'pending'];
+    const validStates = ['on', 'off', 'init', 'error', 'pending', 'unknown'];
     const status = validStates.includes(result && result.status) ? result.status : 'error';
     printerPowerStatus = status;
     printerPowerAvailable = Boolean(result && result.available);
-    button.classList.remove('state-on', 'state-off', 'state-init', 'state-error');
+    button.classList.remove(...validStates.map(state => `state-${state}`));
     button.classList.add(`state-${status}`);
-    stateLabel.textContent = status === 'pending' ? studioText('powerPending') : status;
+    stateLabel.dataset.uiText = `powerState_${status}`;
+    stateLabel.textContent = studioText(`powerState_${status}`);
+    button.ariaLabel = `${studioText('powerLabel')}: ${studioText(`powerState_${status}`)}`;
     button.disabled = !currentDeviceIp || printerPowerRequestActive ||
         !printerPowerAvailable || !['on', 'off'].includes(status);
-    button.title = (result && result.detail) ||
+    if (result && result.detailKey) button.dataset.uiLabel = result.detailKey;
+    else delete button.dataset.uiLabel;
+    button.title = (result && result.detailKey && studioText(result.detailKey)) || (result && result.detail) ||
         (result && result.device ? `${result.device}: ${status}` : `Power: ${status}`);
 }
 
 function resetPowerTarget(host) {
+    configurationRecovery = null;
+    const recoveryPanel = document.getElementById('kace-configuration-recovery');
+    if (recoveryPanel) recoveryPanel.hidden = true;
+    emergencyStopRequestActive = false;
     firmwareGeneration = null;
+    pendingTerminalData = [];
+    pendingTerminalClosedGeneration = null;
     const accessButton = document.getElementById('authorize-moonraker-btn');
     if (accessButton) accessButton.disabled = true;
     powerSelection += 1;
@@ -2451,11 +2992,30 @@ function currentPowerContext(context) {
         context.host === currentDeviceIp.trim().toLowerCase();
 }
 
+function currentSshContext(context) {
+    return Boolean(sshConnected && context && Number.isInteger(firmwareGeneration) &&
+        context.session === firmwareGeneration && context.selection === powerSelection &&
+        context.host === currentDeviceIp.trim().toLowerCase());
+}
+
 window.invalidatePowerSession = function(context) {
     if (context && context.selection === powerSelection &&
         context.host === currentDeviceIp.trim().toLowerCase() &&
         (!powerContext || samePowerContext(context, powerContext))) {
-        resetPowerTarget(currentDeviceIp);
+        // The selected host is unchanged. Incrementing selection here would
+        // cancel the backend's reconnect and reject its restored authority.
+        stopPowerPolling();
+        powerRequestSequence++;
+        powerStatusRequest = null;
+        powerAuthorityRequest++;
+        powerContext = null;
+        remotePowerAuthority = null;
+        printerPowerRequestActive = false;
+        emergencyStopRequestActive = false;
+        configurationRecovery = null;
+        const recoveryPanel = document.getElementById('kace-configuration-recovery');
+        if (recoveryPanel) recoveryPanel.hidden = true;
+        renderPrinterPower({ available: false, status: 'unknown', detailKey: 'powerUnknownHint' });
     }
 };
 
@@ -2482,23 +3042,20 @@ async function authorizeMoonrakerAccess() {
         const candidate = await window.pywebview.api.inspect_moonraker_client(context);
         if (!currentPowerContext(context)) return;
         if (!candidate.ok || !samePowerContext(candidate.power_context, context)) {
-            throw new Error(candidate.detail || 'Could not verify this computer’s IP');
+            throw new Error(candidate.detail || studioText('moonrakerVerifyIpFailed'));
         }
-        if (!window.confirm(`Allow ${candidate.ip} to control Moonraker on ${context.host}?\n\n` +
-            'This grants persistent access from that IP, including Mainsail and printer power. ' +
-            'Moonraker will restart if the configuration changes. ' +
-            'Run bootstrap first if Moonraker is not installed.')) return;
+        if (!window.confirm(studioText('moonrakerAuthorizeConfirm')
+            .replace('{ip}', () => candidate.ip).replace('{host}', () => context.host))) return;
         if (!currentPowerContext(context)) return;
         const result = await window.pywebview.api.authorize_moonraker_client(candidate.ip, context);
         if (!currentPowerContext(context)) return;
         if (!result.ok || !samePowerContext(result.power_context, context)) {
-            throw new Error(result.detail || 'Moonraker authorization failed');
+            throw new Error(result.detail || studioText('moonrakerAuthorizeFailed'));
         }
-        window.alert(result.changed ? 'Moonraker access authorized. Mainsail can now connect from this IP.'
-            : 'This IP is already authorized in moonraker.conf.');
+        window.alert(studioText(result.changed ? 'moonrakerAuthorized' : 'moonrakerAlreadyAuthorized'));
         refreshPrinterPower();
     } catch (error) {
-        if (currentPowerContext(context)) window.alert(`Moonraker access: ${error.message || error}`);
+        if (currentPowerContext(context)) window.alert(`${studioText('moonrakerAccess')}: ${error.message || error}`);
     } finally {
         if (currentPowerContext(context)) button.disabled = !sshConnected;
     }
@@ -2592,12 +3149,30 @@ async function togglePrinterPower() {
     const context = powerContext;
     powerRequestSequence += 1;
     const action = printerPowerStatus === 'on' ? 'power_off' : 'power_on';
-    renderPrinterPower({ available: true, status: 'init', detail: 'Waiting for Moonraker confirmation…' });
+    renderPrinterPower({ available: true, status: 'init', detail: studioText('powerWaiting') });
     try {
-        await window.pywebview.api[action](context.host, powerDevice, context);
+        if (action === 'power_off') {
+            const review = await window.pywebview.api.inspect_power_off(context.host, powerDevice, context);
+            if (!currentPowerContext(context)) return;
+            if (!review?.ok || !samePowerContext(review.power_context, context) || review.device !== powerDevice) {
+                throw new Error(studioText(review?.code) || studioText('powerOffUnknown'));
+            }
+            const readings = Object.entries(review.review.heaters).map(([name, value]) =>
+                `${name}: ${value.temperature} °C (${studioText('powerTarget')} ${value.target} °C)`).join('\n');
+            const message = studioText('powerOffConfirm').replace('{host}', () => context.host)
+                .replace('{device}', () => powerDevice).replace('{state}', () => review.review.state)
+                .replace('{readings}', () => readings);
+            if (!window.confirm(message) || !currentPowerContext(context)) return;
+            const result = await window.pywebview.api.power_off(context.host, powerDevice, context, review.approval_token);
+            if (!currentPowerContext(context)) return;
+            if (!result?.ok) throw new Error(studioText(result?.code) || studioText('powerActionFailed'));
+        } else {
+            await window.pywebview.api[action](context.host, powerDevice, context);
+        }
     } catch (error) {
         if (currentPowerContext(context)) {
             renderPrinterPower({ available: false, status: 'error', detail: String(error) });
+            if (action === 'power_off') window.alert(error.message || String(error));
         }
     } finally {
         if (currentPowerContext(context)) {
@@ -2605,6 +3180,31 @@ async function togglePrinterPower() {
             // The command response is not UI state. Re-read the same Moonraker
             // power device that Mainsail observes and render only that result.
             await refreshPrinterPower();
+        }
+    }
+}
+
+let emergencyStopRequestActive = false;
+async function requestLogicalEmergencyStop() {
+    const context = powerContext ? {...powerContext} : null;
+    if (!currentPowerContext(context) || emergencyStopRequestActive || !window.pywebview?.api) return;
+    if (!window.confirm(studioText('emergencyConfirm').replace('{host}', () => context.host)) ||
+        !currentPowerContext(context)) return;
+    emergencyStopRequestActive = true;
+    const button = document.getElementById('printer-emergency-btn');
+    if (button) button.disabled = true;
+    try {
+        const result = await window.pywebview.api.emergency_stop(context.host, context);
+        if (!currentPowerContext(context)) return;
+        const acknowledged = result?.ok && result.status === 'requested' &&
+            samePowerContext(result.power_context, context);
+        window.alert(studioText(acknowledged ? 'emergencyRequested' : 'emergencyUnknown'));
+    } catch (_) {
+        if (currentPowerContext(context)) window.alert(studioText('emergencyUnknown'));
+    } finally {
+        if (currentPowerContext(context)) {
+            emergencyStopRequestActive = false;
+            if (button) button.disabled = false;
         }
     }
 }
@@ -2628,8 +3228,180 @@ function disconnectSSH() {
     }
 }
 
+async function resumeKaceInstallation() {
+    const button = document.getElementById('kace-resume-installation');
+    const view = kaceWorkflowViews.get(button?.dataset.workflowId);
+    const context = powerContext ? {...powerContext} : null;
+    if (!view || button.disabled || bootstrapActive || !sshConnected || !terminalShellOpen ||
+        view.generation !== firmwareGeneration || !currentSshContext(context) ||
+        !window.pywebview?.api?.resume_kace_installation) return;
+    const generation = firmwareGeneration;
+    const sequence = view.sequence;
+    bootstrapActive = true;
+    bootstrapFailureHandled = false;
+    bootstrapAuthoritativeSeen = false;
+    bootstrapBuffer = '';
+    bootstrapEventCursors.clear();
+    button.disabled = true;
+    const installButton = document.getElementById('bootstrap-btn');
+    if (installButton) installButton.disabled = true;
+    const status = document.getElementById('kace-resume-status');
+    if (status) { status.dataset.workflowId = view.workflowId; status.hidden = false; status.textContent = workflowText('resumePreparing', view); }
+    try {
+        const result = await window.pywebview.api.resume_kace_installation(view.workflowId, sequence, generation, context);
+        if (!currentSshContext(context)) return;
+        if (!result || !['started', 'busy'].includes(result.status)) {
+            throw new Error(result?.code === 'RESUME_RECONNECT_REQUIRED' ? workflowText('resumeReconnect', view) : result?.message || workflowText('resumeFailed', view));
+        }
+        if (status) status.textContent = workflowText('resumeStarted', view);
+    } catch (error) {
+        if (!currentSshContext(context)) return;
+        bootstrapActive = false;
+        if (installButton) installButton.disabled = !sshConnected;
+        if (status) status.textContent = workflowText('resumeFailed', view) + ' ' + String(error.message || error);
+        renderKaceWorkflow(view);
+    }
+}
+
+async function discoverKaceConfigurations() {
+    const button = document.getElementById('kace-discover-configurations');
+    const source = kaceWorkflowViews.get(button?.dataset.workflowId);
+    const context = powerContext ? {...powerContext} : null;
+    if (!source || button.disabled || bootstrapActive || !currentSshContext(context) || !window.pywebview?.api) return;
+    const request = {source, context, loading: true, operations: []};
+    configurationRecovery = request;
+    button.disabled = true;
+    const panel = document.getElementById('kace-configuration-recovery');
+    const status = document.getElementById('kace-configuration-recovery-status');
+    const select = document.getElementById('kace-configuration-recovery-select');
+    panel.hidden = false;
+    select.replaceChildren();
+    select.disabled = true;
+    document.getElementById('kace-configuration-recovery-choose').disabled = true;
+    status.textContent = studioText('configurationDiscovering');
+    try {
+        const reply = await window.pywebview.api.inspect_kace_configurations(
+            source.workflowId, source.sequence, firmwareGeneration, context);
+        if (configurationRecovery !== request || !currentSshContext(context)) return;
+        if (reply?.status !== 'ok' || !samePowerContext(reply.power_context, context) ||
+            reply.generation !== firmwareGeneration || !Array.isArray(reply.operations)) {
+            throw new Error(reply?.message || studioText('configurationDiscoveryFailed'));
+        }
+        request.operations = reply.operations;
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = studioText('configurationSelect');
+        select.appendChild(placeholder);
+        reply.operations.forEach(operation => {
+            const option = document.createElement('option');
+            option.value = operation.operation_id;
+            option.disabled = operation.recoverable !== true;
+            const reason = operation.reason === 'complete' ? studioText('configurationReadOnly') :
+                operation.reason ? studioText('configurationIncomplete') : '';
+            option.textContent = `${operation.operation_id} · ${operation.state}${reason ? ' · ' + reason : ''}`;
+            select.appendChild(option);
+        });
+        select.value = '';
+        select.disabled = !reply.operations.some(operation => operation.recoverable === true);
+        status.textContent = studioText('configurationInventory').replace('{host}', () => context.host)
+            .replace('{count}', () => String(reply.operations.length)).replace('{rejected}', () => String(reply.rejected || 0)) +
+            (reply.truncated ? '\n' + studioText('configurationTruncated') : '');
+    } catch (error) {
+        if (configurationRecovery === request && currentSshContext(context)) status.textContent = error.message || studioText('configurationDiscoveryFailed');
+    } finally {
+        if (configurationRecovery === request && currentSshContext(context)) {
+            request.loading = false;
+            button.disabled = bootstrapActive;
+        }
+    }
+}
+
+function updateConfigurationRecoverySelection() {
+    const recovery = configurationRecovery;
+    const identity = document.getElementById('kace-configuration-recovery-select').value;
+    document.getElementById('kace-configuration-recovery-choose').disabled = !recovery || recovery.loading ||
+        bootstrapActive || !currentSshContext(recovery.context) ||
+        !recovery.operations.some(operation => operation.operation_id === identity && operation.recoverable === true);
+}
+
+function chooseConfigurationRecovery() {
+    const recovery = configurationRecovery;
+    const identity = document.getElementById('kace-configuration-recovery-select').value;
+    if (!recovery || recovery.loading || bootstrapActive || !currentSshContext(recovery.context)) return;
+    const operation = recovery.operations.find(item => item.operation_id === identity && item.recoverable === true);
+    if (!operation || !/^[0-9a-f]{32}$/.test(identity) || !/^[0-9a-f]{64}$/.test(operation.result_sha256)) return;
+    configurationOperation = {selection: powerSelection, host: recovery.context.host, source: recovery.source,
+        operationId: identity, resultSha256: operation.result_sha256};
+    const workflowId = 'configuration-' + identity;
+    kaceWorkflowViews.delete(workflowId);
+    window.updateKaceWorkflowEvent({schema: 1, workflow_kind: 'configuration', workflow_id: workflowId,
+        sequence: operation.sequence, state: operation.state,
+        detail: studioText('configurationSelected').replace('{host}', () => recovery.context.host).replace('{id}', () => identity)}, firmwareGeneration, true);
+    document.getElementById('kace-configuration-recovery').hidden = true;
+    configurationRecovery = null;
+    // Selection restores a projection only. Continue remains a separate click.
+}
+
+async function startKaceConfiguration() {
+    const button = document.getElementById('kace-new-configuration');
+    const view = kaceWorkflowViews.get(button?.dataset.workflowId);
+    const context = powerContext ? {...powerContext} : null;
+    if (!view || button.disabled || bootstrapActive || !sshConnected || !terminalShellOpen ||
+        !currentSshContext(context) || !window.pywebview?.api) return;
+    const existing = configurationOperation?.selection === powerSelection ? configurationOperation : null;
+    const source = existing?.source || view;
+    if (source.state !== 'COMPLETE' || source.data?.firmware_authority !== 'durable_checkpoint') return;
+    configurationOperation = existing || {selection: powerSelection, host: context.host, source, operationId: null};
+    bootstrapActive = true;
+    button.disabled = true;
+    const installButton = document.getElementById('bootstrap-btn');
+    if (installButton) installButton.disabled = true;
+    const status = document.getElementById('kace-resume-status');
+    if (status) { status.dataset.workflowId = view.workflowId; status.hidden = false; status.textContent = workflowText('resumePreparing', view); }
+    try {
+        const args = [source.workflowId, source.sequence, firmwareGeneration, context];
+        const result = existing?.operationId
+            ? await window.pywebview.api.resume_kace_configuration(existing.operationId, ...args, existing.resultSha256 || null)
+            : await window.pywebview.api.start_kace_configuration(...args);
+        if (!currentSshContext(context)) return;
+        if (existing?.operationId && result?.status === 'complete' && result.operation_id === existing.operationId) {
+            bootstrapActive = false;
+            window.updateKaceWorkflowEvent({schema: 1, workflow_kind: 'configuration',
+                workflow_id: 'configuration-' + existing.operationId, sequence: result.result.sequence,
+                state: 'COMPLETE', detail: result.result.detail || ''}, firmwareGeneration);
+            if (status) { status.hidden = false; status.textContent = workflowText('configurationComplete', view); }
+            return;
+        }
+        if (!result || result.status !== 'started') throw new Error(result?.message || workflowText('configurationPending', view));
+        configurationOperation.operationId = result.operation_id;
+        configurationOperation.resultSha256 = null;
+        if (status) status.textContent = workflowText('configurationHint', view);
+    } catch (error) {
+        if (!currentSshContext(context)) return;
+        bootstrapActive = false;
+        if (!existing && !configurationOperation?.operationId) configurationOperation = null;
+        if (installButton) installButton.disabled = !sshConnected;
+        renderKaceWorkflow(view);
+        if (status) { status.hidden = false; status.textContent = String(error.message || error); }
+    }
+}
+
+function restoreConfigurationProjection() {
+    if (!configurationOperation || configurationOperation.host !== powerContext?.host ||
+        !configurationOperation.operationId || !configurationOperation.view) return false;
+    configurationOperation.selection = powerSelection;
+    const view = configurationOperation.view;
+    view.generation = firmwareGeneration;
+    view.connectionLost = false;
+    kaceWorkflowViews.set(view.workflowId, view);
+    renderKaceWorkflow(view);
+    return true;
+}
+
 function startBootstrap() {
     if (!sshConnected || bootstrapActive) return;
+    const context = powerContext ? {...powerContext} : null;
+    if (window.pywebview && window.pywebview.api && !currentSshContext(context)) return;
 
     const selectedUi = document.getElementById('bootstrap-ui-select-imager').value || 'mainsail';
 
@@ -2660,7 +3432,7 @@ function startBootstrap() {
         if (el) el.classList.remove('active', 'done');
     });
     const stageLabel = document.getElementById('bootstrap-stage-label');
-    if (stageLabel) stageLabel.textContent = 'Starting bootstrap...';
+    if (stageLabel) { stageLabel.dataset.uiText = 'bootstrapStarting'; stageLabel.textContent = studioText('bootstrapStarting'); }
 
     term.write(`\r\n\x1b[1;36m[KACE Workspace] Starting KACE bootstrap execution [UI selection: ${selectedUi}]... \x1b[0m\r\n`);
 
@@ -2669,7 +3441,8 @@ function startBootstrap() {
     bootstrapFailureHandled = false;
 
     if (window.pywebview && window.pywebview.api) {
-        window.pywebview.api.start_bootstrap(selectedUi).then(result => {
+        window.pywebview.api.start_bootstrap(selectedUi, context).then(result => {
+            if (!currentSshContext(context)) return;
             if (!result || !['started', 'busy'].includes(result.status)) {
                 completeBootstrapTerminal(
                     'BOOTSTRAP_FAILED',
@@ -2677,6 +3450,7 @@ function startBootstrap() {
                 );
             }
         }).catch(error => {
+            if (!currentSshContext(context)) return;
             completeBootstrapTerminal('BOOTSTRAP_FAILED', `Bootstrap start failed: ${error}`);
         });
     } else {
@@ -2728,6 +3502,7 @@ function toggleTheme() {
 // ── Form Persistence (localStorage + Python preferences) ──────────────────
 
 const FORM_PERSIST_KEY = 'kace_form_state';
+// Skipping SD readback is a manual session choice, never a saved default.
 const PERSISTED_FIELDS = [
     { id: 'hostname-input', type: 'value' },
     { id: 'timezone-select', type: 'value' },
@@ -2740,7 +3515,6 @@ const PERSISTED_FIELDS = [
     { id: 'ssh-username', type: 'value' },
     { id: 'wifi-security-select', type: 'value' },
     { id: 'power-device-name', type: 'value' },
-    { id: 'skip-write-verification', type: 'checked' },
 ];
 
 function saveFormState() {
@@ -3178,7 +3952,7 @@ window.terminalContextMenuAction = function (action) {
 };
 
 function handleTerminalPaste(text) {
-    if (sshConnected && window.pywebview && window.pywebview.api) {
+    if (sshConnected && terminalShellOpen && window.pywebview && window.pywebview.api) {
         window.pywebview.api.send_ssh_input(text);
     } else if (loginState === 'PROMPTING_USER' || loginState === 'PROMPTING_PASS') {
         for (let i = 0; i < text.length; i++) {
@@ -3191,7 +3965,7 @@ function handleTerminalPaste(text) {
 
 
 let checkpointWatchToken = 0;
-function startFirmwareCheckpointWatch() {
+function startFirmwareCheckpointWatch(resumedSession = false) {
     const token = ++checkpointWatchToken;
     const generation = firmwareGeneration;
     const deadline = Date.now() + 2 * 60 * 60 * 1000;
@@ -3201,7 +3975,9 @@ function startFirmwareCheckpointWatch() {
             const result = await window.pywebview.api.get_firmware_workflow_checkpoint();
             if (token !== checkpointWatchToken || !sshConnected || generation !== firmwareGeneration) return;
             if (result && result.generation === generation && result.event) {
-                window.updateKaceWorkflowEvent(result.event, generation);
+                const previous = kaceWorkflowViews.get(result.event.workflow_id);
+                const resumed = resumedSession && (!previous || previous.generation !== generation);
+                window.updateKaceWorkflowEvent(result.event, generation, resumed);
             }
         } catch (error) { console.debug('Checkpoint observation unavailable', error); }
         window.setTimeout(observe, 3000);
@@ -3211,35 +3987,73 @@ function startFirmwareCheckpointWatch() {
 
 const WORKFLOW_TEXT = {
     English: {
+        configurationAction: 'New configuration', configurationResume: 'Continue configuration', configurationHint: 'Generate and review a new configuration. Publishing requires approval in KACE; installation history stays unchanged.', configurationPending: 'Configuration remains pending. Reconnect SSH and continue this operation; do not reinstall.', configurationComplete: 'New configuration verified and completed.', configurationPrepare: 'Generate and validate', configurationReview: 'Review and approve', configurationActivate: 'Publish and verify',
+        resumeReconnect: 'Disconnect SSH, reconnect, and press Resume installation before typing in the terminal.', resumeAction: 'Resume installation', resumePreparing: 'Preparing validation on this PC…', resumeStarted: 'Request sent. Check the terminal to continue installation.', resumeFailed: 'Could not resume installation.', resumeIncomplete: 'Installation remains pending. Review the terminal before resuming.',
+        phase_ARTIFACT_READY: 'Firmware ready to flash', phase_AWAITING_FLASH: 'Firmware ready to flash', phase_VERIFYING_MCU: 'Waiting for MCU verification',
         title: 'KACE installation', completed: 'Completed', recovery: 'Recovery required', failed: 'Failed', action: 'Action required', running: 'In progress',
         completeDetail: 'MCU verified. Configuration installed. Klipper ready. Next: hardware commissioning.',
         recoveryDetail: 'Installation needs attention. Continue the pending installation in the terminal. Technical details are available below.',
         failedDetail: 'Installation stopped. Review the error and continue in the terminal.',
         continueDetail: 'Follow the installation instructions in the terminal.',
+        history: 'Stages and technical details', disconnected: 'Connection lost',
+        disconnectedDetail: 'Host status is unknown. Reconnect to check the saved installation.',
+        resumeDetail: 'Verification is pending. Use Resume installation to restore PC validation, then choose Continue in KACE.',
+        observing: 'Waiting for installation verification',
+        observingDetail: 'SSH is connected. Waiting up to 45 seconds for KACE to finish its existing verification; no new installation is started.',
+        phase_VERIFYING_CONFIG: 'Verifying the active configuration', phase_FIRMWARE_RESTART: 'Restarting Klipper',
+        phase_ROLLING_BACK: 'Restoring the previous configuration', phase_VERIFYING_ROLLBACK: 'Verifying restoration',
     },
     'Español': {
+        configurationAction: 'Nueva configuración', configurationResume: 'Continuar configuración', configurationHint: 'Generá y revisá una nueva configuración. Publicar requiere aprobación en KACE; el historial de instalación se conserva.', configurationPending: 'La configuración sigue pendiente. Reconectá SSH y continuá esta operación; no reinstales.', configurationComplete: 'Nueva configuración verificada y completada.', configurationPrepare: 'Generar y validar', configurationReview: 'Revisar y aprobar', configurationActivate: 'Publicar y verificar',
+        resumeReconnect: 'Desconectá SSH, reconectá y pulsá Continuar instalación antes de escribir en la terminal.', resumeAction: 'Continuar instalación', resumePreparing: 'Preparando la validación en esta PC…', resumeStarted: 'Solicitud enviada. Revisá la terminal para continuar la instalación.', resumeFailed: 'No se pudo continuar la instalación.', resumeIncomplete: 'La instalación sigue pendiente. Revisá la terminal antes de continuar.',
+        phase_ARTIFACT_READY: 'Firmware listo para flashear', phase_AWAITING_FLASH: 'Firmware listo para flashear', phase_VERIFYING_MCU: 'Esperando verificar la MCU',
         title: 'Instalación de KACE', completed: 'Completada', recovery: 'Recuperación necesaria', failed: 'Falló', action: 'Acción requerida', running: 'En curso',
-        completeDetail: 'MCU verificada. Configuración instalada. Klipper listo. Siguiente paso: commissioning del hardware.',
+        completeDetail: 'MCU verificada. Configuración instalada. Klipper listo. Siguiente paso: puesta en marcha física.',
         recoveryDetail: 'La instalación necesita atención. Continuá la instalación pendiente en la terminal. Abajo están los detalles técnicos.',
         failedDetail: 'La instalación se detuvo. Revisá el error y continuá en la terminal.',
         continueDetail: 'Seguí las instrucciones de instalación en la terminal.',
+        history: 'Etapas y detalles técnicos', disconnected: 'Sin conexión',
+        disconnectedDetail: 'El estado del host es desconocido. Reconectá para consultar la instalación guardada.',
+        resumeDetail: 'La verificación está pendiente. Usá Continuar instalación para restablecer la validación en la PC y elegí Continuar en KACE.',
+        observing: 'Esperando la verificación de la instalación',
+        observingDetail: 'SSH está conectado. Esperando hasta 45 segundos a que KACE termine la verificación en curso; no se inicia otra instalación.',
+        phase_VERIFYING_CONFIG: 'Verificando la configuración activa', phase_FIRMWARE_RESTART: 'Reiniciando Klipper',
+        phase_ROLLING_BACK: 'Restaurando la configuración anterior', phase_VERIFYING_ROLLBACK: 'Verificando la restauración',
     },
     'Português': {
+        configurationAction: 'Nova configuração', configurationResume: 'Continuar configuração', configurationHint: 'Gere e revise uma nova configuração. Publicar exige aprovação no KACE; o histórico da instalação é preservado.', configurationPending: 'A configuração continua pendente. Reconecte o SSH e continue esta operação; não reinstale.', configurationComplete: 'Nova configuração verificada e concluída.', configurationPrepare: 'Gerar e validar', configurationReview: 'Revisar e aprovar', configurationActivate: 'Publicar e verificar',
+        resumeReconnect: 'Desconecte o SSH, reconecte e pressione Continuar instalação antes de digitar no terminal.', resumeAction: 'Continuar instalação', resumePreparing: 'Preparando a validação neste PC…', resumeStarted: 'Solicitação enviada. Verifique o terminal para continuar a instalação.', resumeFailed: 'Não foi possível continuar a instalação.', resumeIncomplete: 'A instalação continua pendente. Verifique o terminal antes de continuar.',
+        phase_ARTIFACT_READY: 'Firmware pronto para gravar', phase_AWAITING_FLASH: 'Firmware pronto para gravar', phase_VERIFYING_MCU: 'Aguardando verificar a MCU',
         title: 'Instalação do KACE', completed: 'Concluída', recovery: 'Recuperação necessária', failed: 'Falhou', action: 'Ação necessária', running: 'Em andamento',
         completeDetail: 'MCU verificada. Configuração instalada. Klipper pronto. Próximo passo: comissionamento do hardware.',
         recoveryDetail: 'A instalação precisa de atenção. Continue a instalação pendente no terminal. Os detalhes técnicos estão abaixo.',
         failedDetail: 'A instalação parou. Revise o erro e continue no terminal.',
         continueDetail: 'Siga as instruções de instalação no terminal.',
+        history: 'Etapas e detalhes técnicos', disconnected: 'Sem conexão',
+        disconnectedDetail: 'O estado do host é desconhecido. Reconecte para consultar a instalação salva.',
+        resumeDetail: 'A verificação está pendente. Use Continuar instalação para restaurar a validação no PC e escolha Continuar no KACE.',
+        observing: 'Aguardando a verificação da instalação',
+        observingDetail: 'SSH está conectado. Aguardando até 45 segundos para o KACE concluir a verificação em andamento; nenhuma nova instalação é iniciada.',
+        phase_VERIFYING_CONFIG: 'Verificando a configuração ativa', phase_FIRMWARE_RESTART: 'Reiniciando Klipper',
+        phase_ROLLING_BACK: 'Restaurando a configuração anterior', phase_VERIFYING_ROLLBACK: 'Verificando a restauração',
     },
 };
 function workflowText(key, view) {
+    if (view.kind === 'configuration') {
+        if (['phase_FAILED', 'phase_CANCELLED', 'phase_PENDING_ACTIVATION', 'phase_CONFIG_ERROR'].includes(key)) key = 'configurationPending';
+        if (key === 'phase_WAITING_MOONRAKER') key = 'configurationActivate';
+        key = ({title: 'configurationAction', completeDetail: 'configurationComplete',
+            continueDetail: 'configurationHint', disconnectedDetail: 'configurationPending',
+            recoveryDetail: 'configurationPending', resumeDetail: 'configurationPending'})[key] || key;
+    }
     const language = selectedStudioLanguage || (view.data && view.data.language);
     return (WORKFLOW_TEXT[language || studioLanguage()] || WORKFLOW_TEXT.English)[key];
 }
 function workflowStep(label, view) {
+    if (view.kind === 'configuration') return workflowText(label, view);
     const translations = {
-        'Español': ['Hardware seleccionado', 'Firmware compilado', 'Firmware instalado', 'MCU verificada', 'Configuración generada', 'Preparación del despliegue', 'Verificación de la instalación', 'Instalación completada'],
-        'Português': ['Hardware selecionado', 'Firmware compilado', 'Firmware instalado', 'MCU verificada', 'Configuração gerada', 'Preparação da instalação', 'Verificação da instalação', 'Instalação concluída'],
+        'Español': ['Hardware seleccionado', 'Firmware compilado', 'Flasheo del firmware', 'MCU verificada', 'Configuración generada', 'Preparación del despliegue', 'Verificación de la instalación', 'Instalación completada'],
+        'Português': ['Hardware selecionado', 'Firmware compilado', 'Gravação do firmware', 'MCU verificada', 'Configuração gerada', 'Preparação da instalação', 'Verificação da instalação', 'Instalação concluída'],
     };
     const language = selectedStudioLanguage || (view.data && view.data.language) || studioLanguage();
     const installationLabels = {
@@ -3335,6 +4149,15 @@ function startFirstBootDiscovery(previousDevices = []) {
 
 const STUDIO_INSTALLATION_TEXT = {
     "English": {
+        "hostKeyUnknown": "Unknown SSH server identity",
+        "hostKeyHost": "Host", "hostKeyAlgorithm": "Key algorithm", "hostKeyFingerprint": "Fingerprint",
+        "hostKeyVerify": "Compare this fingerprint with the Pi using a trusted channel before accepting. A wrong identity can expose your password.",
+        "hostKeyPrompt": "Trust this exact identity? (y/n):",
+        "hostKeyAccepted": "Identity approved for the next login. Enter your credentials again.",
+        "hostKeyRejected": "Identity not approved or confirmation expired. Connection cancelled.",
+        "hostKeyChanged": "SECURITY ALERT: The SSH server identity has changed.",
+        "hostKeyChangedHelp": "A reinstalled Pi may have a new key; an attacker may also cause this. Verify its identity independently.",
+        "hostKeyClearPrompt": "Remove the old stored key? The new identity must still be verified. (y/n):",
         "navImager": "Smart Imager",
         "navCredentials": "Credentials",
         "navDiscovery": "Discovery",
@@ -3344,6 +4167,20 @@ const STUDIO_INSTALLATION_TEXT = {
         "imagerIntro": "Prepare a bootable Raspberry Pi OS image pre-configured with primary settings.",
         "configurationOptions": "Configuration Options",
         "piModel": "RASPBERRY PI MODEL",
+        "pi5Hint": "Raspberry Pi 5, 500 / 500+, and Compute Module 5",
+        "pi4Hint": "Raspberry Pi 4 Model B, 400, and Compute Module 4 / 4S",
+        "pi3Hint": "Raspberry Pi 3 Model A+ / B / B+ and Compute Module 3 / 3+",
+        "piZero2Hint": "Raspberry Pi Zero 2 W",
+        "piZeroWHint": "Legacy single-core Raspberry Pi Zero W",
+        "dashboardMainsailHint": "Mainsail web dashboard control panel",
+        "dashboardFluiddHint": "Fluidd web dashboard control panel",
+        "dashboardBothHint": "Install both control interfaces side-by-side",
+        "dashboardBoth": "Both (Mainsail & Fluidd)",
+        "hostExample": "e.g. 192.168.1.50 or kace.local",
+        "hostnameExample": "e.g. kace.local",
+        "hostKeyAborted": "Connection aborted.",
+        "hostKeyClearing": "Clearing stored host key…",
+        "hostKeyClearFailed": "Could not safely update SSH trust storage. Connection remains blocked.",
         "osDashboard": "OS DASHBOARD",
         "imageSource": "OS IMAGE SOURCE",
         "targetStorage": "TARGET SD CARD / USB",
@@ -3369,7 +4206,7 @@ const STUDIO_INSTALLATION_TEXT = {
         "enableSsh": "Enable SSH",
         "sshHint": "Allows KACE Studio to connect to the Pi after it boots and opens the SSH Workspace.",
         "installCrowsnest": "Install Crowsnest (Webcam Streamer)",
-        "crowsnestHint": "Installs the webcam streaming service. Leave it disabled when the printer has no camera.",
+        "crowsnestHint": "Installs or configures webcam streaming. If the image already includes Crowsnest, leaving this unchecked preserves its installation and service state.",
         "passwordAuth": "Enable Password Authentication",
         "passwordAuthHint": "Lets you sign in using the password above. Disable it only when SSH keys are already configured.",
         "relayEnabled": "Pi controls printer power through a GPIO relay",
@@ -3386,7 +4223,30 @@ const STUDIO_INSTALLATION_TEXT = {
         "cancel": "Cancel",
         "flashingComplete": "Flashing Completed!",
         "provisioned": "SD Card successfully flashed and provisioned!",
+        "readbackVerified": "SD readback verified: the written OS image matched its SHA-256 checksum.",
+        "readbackSkipped": "SD readback was skipped. The written OS image was not checked by reading it back.",
+        "readbackScope": "Readback checks the written OS image before boot configuration is added. It does not verify subsequent configuration or KACE installation.",
+        "flashNextSteps": "Safely eject the card, insert it into your Pi, power it on, and open Discovery.",
+        "readbackEvidenceMissing": "There is no valid writer result for this operation. SD preparation cannot be confirmed.",
         "eject": "Eject SD Card",
+        "ejecting": "Ejecting…",
+        "ejectSafe": "Safe to remove",
+        "ejectSafeHint": "The SD card is safe to remove.",
+        "ejectNoDrive": "No completed drive operation is available to eject.",
+        "ejectFailed": "The SD card could not be ejected. Keep it inserted and retry.",
+        "ejectDesktopOnly": "Eject is available only in the Windows desktop application.",
+        "recoveryConnected": "Connection to the Pi restored.",
+        "recoveryWaiting": "SSH restored. Waiting up to 45 seconds for KACE's saved installation verification. No restart or installation is repeated.",
+        "recoveryComplete": "printer.cfg and the required files were installed and verified on the Pi.",
+        "recoveryPending": "Installation progress is preserved, but completion still needs verification. Use Resume installation to continue with PC validation.",
+        "recoveryUnavailable": "The installation state could not be verified. Refresh the connection to read the saved installation before resuming.",
+        "aboutSsh": "About enabling SSH",
+        "aboutCrowsnest": "About Crowsnest",
+        "aboutPasswordAuth": "About password authentication",
+        "aboutRelay": "About GPIO relay power control",
+        "aboutReadback": "About SD readback verification",
+        "aboutActiveLow": "About active low relay signals",
+        "aboutRestart": "About restarting Klipper after power is enabled",
         "done": "Done",
         "sshDisconnected": "SSH Session: Disconnected",
         "noSshSession": "No active session. Select a device in the Discovery tab to connect.",
@@ -3474,6 +4334,24 @@ const STUDIO_INSTALLATION_TEXT = {
         "hide": "Hide",
         "architecture": "Architecture",
         "refreshDrives": "Refresh drives",
+        "driveScanning": "Scanning for removable drives…",
+        "driveEmpty": "No removable drives found.",
+        "driveQueryFailed": "Could not query removable drives.",
+        "driveRisk": "HIGH-RISK HDD/SSD",
+        "driveNumber": "Drive",
+        "driveSerial": "Serial",
+        "customSelectionChanged": "The custom image or Pi selection changed. Review and confirm it again.",
+        "eraseDrivePhrase": "ERASE DRIVE {number}",
+        "driveApprovalExpired": "The selected drive changed. Review the destination and confirm again.",
+        "customArchAck": "If Studio cannot verify this image’s architecture, I confirm that I checked its compatibility with the selected Pi and architecture.",
+        "flashErrorAction": "Check the error and the destination before starting again.",
+        "ipRequired": "Enter an IP address or hostname.",
+        "ipInvalid": "Invalid address. Use letters, digits, dots or hyphens and an optional port.",
+        "ipProbing": "Checking…",
+        "ipProbeHost": "Checking {host}…",
+        "ipUnresponsive": "The host did not respond.",
+        "ipProbeFailed": "Could not reach SSH (22) or Moonraker (7125) on this host.",
+        "ipProbeError": "Connection check failed.",
         "theme": "Toggle Light/Dark Mode",
         "changeLanguage": "Change language: {language}",
         "directory": "Remote directory",
@@ -3495,12 +4373,39 @@ const STUDIO_INSTALLATION_TEXT = {
         "wifi-password": "Wi-Fi password",
         "wifi-password-confirm": "Confirm Wi-Fi password",
         "powerPending": "Pending setup",
+        "powerState_on": "On", "powerState_off": "Off", "powerState_init": "Checking",
+        "powerState_error": "Error", "powerState_pending": "Pending setup", "powerState_unknown": "Unknown",
+        "powerUnknownHint": "No connection: the printer power state cannot be confirmed.",
+        "sshConnected": "SSH connected", "sshDisconnected": "SSH disconnected",
+        "sshRecoveryTrying": "Reconnecting to the Pi to read installation progress…",
+        "sshRecoveryFailed": "Automatic reconnection failed. Sign in again to check the saved installation.",
+        "sshConnectHint": "Select a device in Discovery to connect.",
+        "sshLost": "SSH connection lost. Host status is unknown; reconnect to check the saved installation.",
+        "terminalClosed": "Terminal finished. SSH remains connected. Disconnect and connect again to open a terminal.",
+        "workflowHistory": "Stages and technical details",
+        "bootstrapPackages": "Packages", "bootstrapPatch": "Service setup", "bootstrapConfigs": "Configuration",
+        "bootstrapDashboard": "Web interface", "bootstrapClient": "Client configuration", "bootstrapServices": "Services",
+        "bootstrapWaiting": "Waiting to start…",
+        "bootstrapStarting": "Starting installation…", "bootstrapComplete": "Host setup and KACE installation completed.",
+        "stage_PACKAGES": "Installing packages…", "stage_KLIPPER": "Installing Klipper…",
+        "stage_KLIPPER_FIX": "Configuring Klipper service…", "stage_MOONRAKER": "Installing Moonraker…",
+        "stage_CONFIGS": "Writing printer configuration…", "stage_MAINSAIL": "Installing Mainsail…",
+        "stage_FLUIDD": "Installing Fluidd…", "stage_CLIENT_CFG": "Downloading client configuration…",
+        "stage_NGINX": "Configuring Nginx…", "stage_SERVICES": "Starting services…",
+        "stage_CROWSNEST": "Installing Crowsnest…", "stage_KACE": "Installing KACE…",
         "verifying": "Verifying image...",
         "writing": "Writing...",
         "search": "First-boot search",
         "searchDone": "First-boot search finished. Manual scan remains available.",
         "stop": "Stop search",
         "download": "Download firmware",
+        "firmwareDownloadIncomplete": "Firmware was not saved. Keep its original filename and retry from the current installation.",
+        "configurationDownload": "Download configuration",
+        "configurationDownloadHint": "ZIP with generated printer.cfg and, if selected, macros.cfg. Downloading does not install them.",
+        "configurationDownloadSaving": "Choose where to save the configuration ZIP…",
+        "configurationDownloadSuccess": "Configuration downloaded. This does not apply it to the printer.",
+        "configurationDownloadChanged": "The session or generated configuration changed. Refresh the current flow and retry.",
+        "configurationDownloadFailed": "Could not download the generated configuration. Check the connection and that its files still exist, then retry.",
         "progressDrive": "Drive",
         "progressFlash": "Flash",
         "progressBoot": "Boot",
@@ -3509,9 +4414,49 @@ const STUDIO_INSTALLATION_TEXT = {
         "remoteFiles": "Remote files",
         "prebakedFamily": "Pre-baked Klipper image",
         "powerLabel": "Power",
+        "configurationDiscover": "Find saved configurations",
+        "configurationDiscovering": "Reading saved operation receipts… No recovery is being started.",
+        "configurationSelect": "Select a saved operation",
+        "configurationChoose": "Review selected operation",
+        "configurationReadOnly": "Completed, read only",
+        "configurationIncomplete": "Generated manifest unavailable or invalid; recovery blocked",
+        "configurationInventory": "Host: {host}. Valid receipts: {count}; rejected entries: {rejected}. Select an operation to review it; Continue requires a separate click. Generated file contents will be checked by KACE before recovery.",
+        "configurationTruncated": "The inventory reached its size limit. Other operations may exist and are not shown. No operation was selected automatically.",
+        "configurationDiscoveryFailed": "Saved configuration operations could not be verified.",
+        "configurationSelected": "Saved operation {id} on {host}. Review this identity and click Continue to request recovery; nothing has been resumed yet.",
+        "powerWaiting": "Waiting for Moonraker…",
+        "powerTarget": "target",
+        "powerOffConfirm": "Normal electrical power OFF\nHost: {host}\nDevice: {device}\nPrint state: {state}\nObserved heaters:\n{readings}\n\nThese readings do not prove that cutting power is safe. Confirm that you know what this relay powers and that the printer has cooled sufficiently for its wiring and cooling requirements. Cut power now?",
+        "powerOffProtection": "Normal OFF is blocked: Moonraker printing protection is not verified. Review and update the power configuration first.",
+        "powerOffChanged": "Conditions changed. Review the destination and printer state again before normal OFF.",
+        "powerOffUnknown": "Normal OFF is blocked because printer or heater information is unavailable.",
+        "powerOffJob": "Normal OFF is blocked while printing, paused, or in an unknown/error state.",
+        "powerOffHeating": "Normal OFF is blocked while any heater target is active. Disable heating and allow the required cooling first.",
+        "powerOffConfirmation": "Normal OFF needs a new confirmation; the previous review is missing, expired or already used.",
+        "powerActionFailed": "The power action could not be confirmed. Its outcome may be unknown. Check the observed state before another action.",
+        "emergencyLabel": "Logical emergency stop",
+        "emergencyHint": "Request a Klipper emergency stop. This does not cut electrical power.",
+        "emergencyConfirm": "Request Klipper emergency stop on {host}?\n\nThis is a logical stop, NOT an electrical power cutoff. It does not rely on a normal OFF review. If the network or host is unavailable, use the physical emergency stop procedure for this printer.",
+        "emergencyRequested": "Klipper acknowledged the logical emergency request. Studio did not send a relay cutoff command. Verify actual power and printer state physically, then follow its recovery procedure.",
+        "emergencyUnknown": "The logical emergency request could not be confirmed. Its outcome is unknown and it will not be retried automatically. Studio did not send a relay cutoff command. Use the physical emergency procedure if necessary and verify actual power state.",
+        "moonrakerAccess": "Moonraker access",
+        "moonrakerVerifyIpFailed": "Could not verify this computer’s IP.",
+        "moonrakerAuthorizeFailed": "Moonraker authorization failed.",
+        "moonrakerAuthorizeConfirm": "Allow {ip} to control Moonraker on {host}?\n\nThis grants persistent access from that IP, including Mainsail and printer power. Moonraker will restart if the configuration changes. Run bootstrap first if Moonraker is not installed.",
+        "moonrakerAuthorized": "Moonraker access authorized. Mainsail can now connect from this IP.",
+        "moonrakerAlreadyAuthorized": "This IP is already authorized in moonraker.conf.",
         "ssidPlaceholder": "Network name / SSID"
     },
     "Español": {
+        "hostKeyUnknown": "Identidad desconocida del servidor SSH",
+        "hostKeyHost": "Equipo", "hostKeyAlgorithm": "Algoritmo de clave", "hostKeyFingerprint": "Huella",
+        "hostKeyVerify": "Compara esta huella con la del Pi por un canal confiable antes de aceptar. Una identidad incorrecta puede exponer tu contraseña.",
+        "hostKeyPrompt": "¿Confiar en esta identidad exacta? (y/n):",
+        "hostKeyAccepted": "Identidad aprobada para el próximo acceso. Introduce nuevamente tus credenciales.",
+        "hostKeyRejected": "Identidad no aprobada o confirmación vencida. Conexión cancelada.",
+        "hostKeyChanged": "ALERTA DE SEGURIDAD: La identidad del servidor SSH cambió.",
+        "hostKeyChangedHelp": "Un Pi reinstalado puede tener otra clave; también puede ser un ataque. Verifica su identidad de forma independiente.",
+        "hostKeyClearPrompt": "¿Eliminar la clave guardada? La nueva identidad deberá verificarse. (y/n):",
         "navImager": "Grabador de imágenes",
         "navCredentials": "Credenciales",
         "navDiscovery": "Descubrimiento",
@@ -3521,6 +4466,20 @@ const STUDIO_INSTALLATION_TEXT = {
         "imagerIntro": "Prepará una imagen de Raspberry Pi OS con la configuración inicial.",
         "configurationOptions": "Opciones de configuración",
         "piModel": "MODELO RASPBERRY PI",
+        "pi5Hint": "Raspberry Pi 5, 500 / 500+ y Compute Module 5",
+        "pi4Hint": "Raspberry Pi 4 modelo B, 400 y Compute Module 4 / 4S",
+        "pi3Hint": "Raspberry Pi 3 modelos A+ / B / B+ y Compute Module 3 / 3+",
+        "piZero2Hint": "Raspberry Pi Zero 2 W",
+        "piZeroWHint": "Raspberry Pi Zero W de primera generación con un solo núcleo",
+        "dashboardMainsailHint": "Panel de control web de Mainsail",
+        "dashboardFluiddHint": "Panel de control web de Fluidd",
+        "dashboardBothHint": "Instalar las dos interfaces de control en paralelo",
+        "dashboardBoth": "Ambas (Mainsail y Fluidd)",
+        "hostExample": "p. ej., 192.168.1.50 o kace.local",
+        "hostnameExample": "p. ej., kace.local",
+        "hostKeyAborted": "Conexión cancelada.",
+        "hostKeyClearing": "Eliminando la clave guardada del equipo…",
+        "hostKeyClearFailed": "No se pudo actualizar de forma segura el almacén de claves SSH. La conexión sigue bloqueada.",
         "osDashboard": "INTERFAZ WEB",
         "imageSource": "ORIGEN DE LA IMAGEN",
         "targetStorage": "SD / USB DE DESTINO",
@@ -3546,7 +4505,7 @@ const STUDIO_INSTALLATION_TEXT = {
         "enableSsh": "Habilitar SSH",
         "sshHint": "Permite conectarse al Pi después del arranque y abrir el espacio SSH.",
         "installCrowsnest": "Instalar Crowsnest (cámara web)",
-        "crowsnestHint": "Instala el servicio de cámara web. Dejalo deshabilitado si no hay cámara.",
+        "crowsnestHint": "Instala o configura el servicio de cámara web. Si la imagen ya incluye Crowsnest, dejarlo sin marcar conserva su instalación y el estado del servicio.",
         "passwordAuth": "Habilitar autenticación por contraseña",
         "passwordAuthHint": "Permite ingresar con la contraseña indicada. Deshabilitalo solo si las claves SSH ya están configuradas.",
         "relayEnabled": "El Pi controla la energía mediante un relé GPIO",
@@ -3563,7 +4522,30 @@ const STUDIO_INSTALLATION_TEXT = {
         "cancel": "Cancelar",
         "flashingComplete": "¡Grabación completada!",
         "provisioned": "¡Tarjeta SD grabada y configurada!",
+        "readbackVerified": "Lectura de la SD verificada: la imagen del sistema grabada coincide con su checksum SHA-256.",
+        "readbackSkipped": "Se omitió la lectura de verificación de la SD. No se comprobó la imagen grabada volviendo a leerla.",
+        "readbackScope": "La lectura comprueba la imagen del sistema antes de añadir la configuración de arranque. No verifica la configuración posterior ni la instalación de KACE.",
+        "flashNextSteps": "Expulsá la tarjeta de forma segura, insertala en la Pi, encendela y abrí Descubrimiento.",
+        "readbackEvidenceMissing": "No hay un resultado válido del grabador para esta operación. No se puede confirmar la preparación de la SD.",
         "eject": "Expulsar tarjeta SD",
+        "ejecting": "Expulsando…",
+        "ejectSafe": "Se puede retirar",
+        "ejectSafeHint": "La tarjeta SD se puede retirar de forma segura.",
+        "ejectNoDrive": "No hay una operación de escritura completada para expulsar la tarjeta.",
+        "ejectFailed": "No se pudo expulsar la tarjeta SD. Mantenela insertada y volvé a intentarlo.",
+        "ejectDesktopOnly": "La expulsión solo está disponible en la aplicación de escritorio de Windows.",
+        "recoveryConnected": "Conexión con la Pi recuperada.",
+        "recoveryWaiting": "SSH recuperado. Esperando hasta 45 segundos la verificación de la instalación guardada por KACE. No se repite ningún reinicio ni instalación.",
+        "recoveryComplete": "printer.cfg y los archivos necesarios quedaron instalados y verificados en la Pi.",
+        "recoveryPending": "La instalación conserva su progreso, pero falta verificar el cierre. Usá Continuar instalación para retomar con validación en la PC.",
+        "recoveryUnavailable": "No se pudo verificar el estado de la instalación. Actualizá la conexión para consultar el estado guardado antes de continuar.",
+        "aboutSsh": "Acerca de habilitar SSH",
+        "aboutCrowsnest": "Acerca de Crowsnest",
+        "aboutPasswordAuth": "Acerca de la autenticación por contraseña",
+        "aboutRelay": "Acerca del control de alimentación por relé GPIO",
+        "aboutReadback": "Acerca de la verificación de lectura de la SD",
+        "aboutActiveLow": "Acerca de las señales de relé activas en nivel bajo",
+        "aboutRestart": "Acerca del reinicio de Klipper después del encendido",
         "done": "Listo",
         "sshDisconnected": "Sesión SSH: desconectada",
         "noSshSession": "No hay una sesión activa. Elegí un equipo en Descubrimiento.",
@@ -3651,6 +4633,24 @@ const STUDIO_INSTALLATION_TEXT = {
         "hide": "Ocultar",
         "architecture": "Arquitectura",
         "refreshDrives": "Actualizar unidades",
+        "driveScanning": "Buscando unidades extraíbles…",
+        "driveEmpty": "No se encontraron unidades extraíbles.",
+        "driveQueryFailed": "No se pudieron consultar las unidades extraíbles.",
+        "driveRisk": "HDD/SSD DE ALTO RIESGO",
+        "driveNumber": "Unidad",
+        "driveSerial": "Número de serie",
+        "customSelectionChanged": "Cambió la imagen propia o la Pi seleccionada. Revisá y confirmá la selección de nuevo.",
+        "eraseDrivePhrase": "BORRAR UNIDAD {number}",
+        "driveApprovalExpired": "Cambió la unidad seleccionada. Revisá el destino y volvé a confirmar.",
+        "customArchAck": "Si Studio no puede verificar la arquitectura de esta imagen, confirmo que comprobé su compatibilidad con la Pi y la arquitectura seleccionadas.",
+        "flashErrorAction": "Revisá el error y el destino antes de volver a iniciar la grabación.",
+        "ipRequired": "Ingresá una dirección IP o un nombre de host.",
+        "ipInvalid": "Dirección inválida. Usá letras, números, puntos o guiones y un puerto opcional.",
+        "ipProbing": "Comprobando…",
+        "ipProbeHost": "Comprobando {host}…",
+        "ipUnresponsive": "El host no respondió.",
+        "ipProbeFailed": "No se pudo contactar a SSH (22) ni a Moonraker (7125) en este host.",
+        "ipProbeError": "Falló la comprobación de conexión.",
         "theme": "Cambiar tema claro/oscuro",
         "changeLanguage": "Cambiar idioma: {language}",
         "directory": "Directorio remoto",
@@ -3672,12 +4672,39 @@ const STUDIO_INSTALLATION_TEXT = {
         "wifi-password": "Contraseña Wi-Fi",
         "wifi-password-confirm": "Confirmar contraseña Wi-Fi",
         "powerPending": "Pendiente de configuración",
+        "powerState_on": "Encendida", "powerState_off": "Apagada", "powerState_init": "Consultando",
+        "powerState_error": "Error", "powerState_pending": "Pendiente de configuración", "powerState_unknown": "Desconocida",
+        "powerUnknownHint": "Sin conexión: no se puede confirmar el estado de la energía de la impresora.",
+        "sshConnected": "SSH conectado", "sshDisconnected": "SSH desconectado",
+        "sshRecoveryTrying": "Reconectando con la Pi para consultar la instalación…",
+        "sshRecoveryFailed": "No se pudo reconectar automáticamente. Iniciá sesión para consultar la instalación guardada.",
+        "sshConnectHint": "Seleccioná un dispositivo en Buscar para conectarte.",
+        "sshLost": "Se perdió la conexión SSH. El estado del host es desconocido; reconectá para consultar la instalación guardada.",
+        "terminalClosed": "La terminal finalizó. SSH sigue conectado. Desconectá y volvé a conectar para abrir una terminal.",
+        "workflowHistory": "Etapas y detalles técnicos",
+        "bootstrapPackages": "Paquetes", "bootstrapPatch": "Configuración del servicio", "bootstrapConfigs": "Configuración",
+        "bootstrapDashboard": "Interfaz web", "bootstrapClient": "Configuración del cliente", "bootstrapServices": "Servicios",
+        "bootstrapWaiting": "Esperando para comenzar…",
+        "bootstrapStarting": "Iniciando la instalación…", "bootstrapComplete": "Preparación del host e instalación de KACE completadas.",
+        "stage_PACKAGES": "Instalando paquetes…", "stage_KLIPPER": "Instalando Klipper…",
+        "stage_KLIPPER_FIX": "Configurando el servicio Klipper…", "stage_MOONRAKER": "Instalando Moonraker…",
+        "stage_CONFIGS": "Escribiendo la configuración…", "stage_MAINSAIL": "Instalando Mainsail…",
+        "stage_FLUIDD": "Instalando Fluidd…", "stage_CLIENT_CFG": "Descargando la configuración del cliente…",
+        "stage_NGINX": "Configurando Nginx…", "stage_SERVICES": "Iniciando servicios…",
+        "stage_CROWSNEST": "Instalando Crowsnest…", "stage_KACE": "Instalando KACE…",
         "verifying": "Verificando imagen...",
         "writing": "Grabando...",
         "search": "Buscar primer arranque",
         "searchDone": "Terminó la búsqueda automática. Podés seguir buscando manualmente.",
         "stop": "Detener búsqueda",
         "download": "Descargar firmware",
+        "firmwareDownloadIncomplete": "El firmware no se guardó. Conservá el nombre original y reintentá desde la instalación actual.",
+        "configurationDownload": "Descargar configuración",
+        "configurationDownloadHint": "ZIP con printer.cfg generado y, si las elegiste, macros.cfg. Descargar no instala los archivos.",
+        "configurationDownloadSaving": "Elegí dónde guardar el ZIP de configuración…",
+        "configurationDownloadSuccess": "Configuración descargada. Esto no la aplica a la impresora.",
+        "configurationDownloadChanged": "Cambió la sesión o la configuración generada. Actualizá el flujo actual y volvé a intentar.",
+        "configurationDownloadFailed": "No se pudo descargar la configuración generada. Revisá la conexión y que sus archivos sigan disponibles; después volvé a intentar.",
         "progressDrive": "Unidad",
         "progressFlash": "Grabar",
         "progressBoot": "Arrancar",
@@ -3686,9 +4713,49 @@ const STUDIO_INSTALLATION_TEXT = {
         "remoteFiles": "Archivos remotos",
         "prebakedFamily": "Imagen con Klipper preinstalado",
         "powerLabel": "Energía",
+        "configurationDiscover": "Buscar configuraciones guardadas",
+        "configurationDiscovering": "Leyendo recibos de operaciones guardadas… No se está iniciando ninguna recuperación.",
+        "configurationSelect": "Seleccioná una operación guardada",
+        "configurationChoose": "Revisar operación seleccionada",
+        "configurationReadOnly": "Completada, sólo lectura",
+        "configurationIncomplete": "Manifiesto generado ausente o inválido; recuperación bloqueada",
+        "configurationInventory": "Host: {host}. Recibos válidos: {count}; entradas rechazadas: {rejected}. Seleccioná una operación para revisarla; Continuar requiere otro clic. KACE verificará el contenido de los archivos generados antes de recuperar.",
+        "configurationTruncated": "El inventario alcanzó su límite de tamaño. Puede haber otras operaciones que no se muestran. No se seleccionó ninguna automáticamente.",
+        "configurationDiscoveryFailed": "No se pudieron verificar las operaciones de configuración guardadas.",
+        "configurationSelected": "Operación guardada {id} en {host}. Revisá esta identidad y pulsá Continuar para solicitar la recuperación; todavía no se reanudó nada.",
+        "powerWaiting": "Esperando a Moonraker…",
+        "powerTarget": "objetivo",
+        "powerOffConfirm": "Apagado eléctrico normal\nHost: {host}\nDispositivo: {device}\nEstado de impresión: {state}\nCalentadores observados:\n{readings}\n\nEstas lecturas no demuestran que cortar la energía sea seguro. Confirmá que conocés qué alimenta este relé y que la impresora se enfrió lo suficiente según su cableado y refrigeración. ¿Cortar la energía ahora?",
+        "powerOffProtection": "Apagado normal bloqueado: no se verificó la protección de impresión de Moonraker. Revisá y actualizá primero la configuración de energía.",
+        "powerOffChanged": "Las condiciones cambiaron. Volvé a revisar el destino y el estado de la impresora antes del apagado normal.",
+        "powerOffUnknown": "Apagado normal bloqueado: falta información de la impresora o de los calentadores.",
+        "powerOffJob": "Apagado normal bloqueado durante una impresión, una pausa o un estado desconocido o de error.",
+        "powerOffHeating": "Apagado normal bloqueado mientras algún calentador tenga un objetivo activo. Desactivá el calentamiento y esperá el enfriamiento necesario.",
+        "powerOffConfirmation": "El apagado normal necesita una nueva confirmación: la revisión anterior falta, venció o ya se utilizó.",
+        "powerActionFailed": "No se pudo confirmar la operación de energía. Su resultado puede ser desconocido. Comprobá el estado observado antes de otra operación.",
+        "emergencyLabel": "Parada de emergencia lógica",
+        "emergencyHint": "Solicita una parada de emergencia de Klipper. No corta la energía eléctrica.",
+        "emergencyConfirm": "¿Solicitar una parada de emergencia de Klipper en {host}?\n\nEs una parada lógica, NO un corte de energía eléctrica. No depende de la revisión de apagado normal. Si la red o el host no están disponibles, usá el procedimiento de emergencia física de esta impresora.",
+        "emergencyRequested": "Klipper confirmó la solicitud de emergencia lógica. Studio no envió una orden de corte al relé. Verificá físicamente la energía y el estado real de la impresora, y seguí su procedimiento de recuperación.",
+        "emergencyUnknown": "No se pudo confirmar la solicitud de emergencia lógica. Su resultado es desconocido y no se reintentará automáticamente. Studio no envió una orden de corte al relé. Usá el procedimiento de emergencia física si hace falta y verificá el estado real de energía.",
+        "moonrakerAccess": "Acceso a Moonraker",
+        "moonrakerVerifyIpFailed": "No se pudo verificar la IP de esta computadora.",
+        "moonrakerAuthorizeFailed": "Falló la autorización de Moonraker.",
+        "moonrakerAuthorizeConfirm": "¿Permitir que {ip} controle Moonraker en {host}?\n\nEsto concede acceso persistente desde esa IP, incluido Mainsail y la energía de la impresora. Moonraker se reiniciará si cambia la configuración. Ejecutá bootstrap primero si Moonraker no está instalado.",
+        "moonrakerAuthorized": "Acceso a Moonraker autorizado. Mainsail ya puede conectarse desde esta IP.",
+        "moonrakerAlreadyAuthorized": "Esta IP ya está autorizada en moonraker.conf.",
         "ssidPlaceholder": "Nombre de la red / SSID"
     },
     "Português": {
+        "hostKeyUnknown": "Identidade desconhecida do servidor SSH",
+        "hostKeyHost": "Dispositivo", "hostKeyAlgorithm": "Algoritmo da chave", "hostKeyFingerprint": "Impressão digital",
+        "hostKeyVerify": "Compare esta impressão digital com a do Pi por um canal confiável antes de aceitar. Uma identidade incorreta pode expor sua senha.",
+        "hostKeyPrompt": "Confiar nesta identidade exata? (y/n):",
+        "hostKeyAccepted": "Identidade aprovada para o próximo acesso. Informe suas credenciais novamente.",
+        "hostKeyRejected": "Identidade não aprovada ou confirmação expirada. Conexão cancelada.",
+        "hostKeyChanged": "ALERTA DE SEGURANÇA: A identidade do servidor SSH mudou.",
+        "hostKeyChangedHelp": "Um Pi reinstalado pode ter outra chave; também pode ser um ataque. Verifique sua identidade de forma independente.",
+        "hostKeyClearPrompt": "Remover a chave salva? A nova identidade ainda deverá ser verificada. (y/n):",
         "navImager": "Gravador de imagens",
         "navCredentials": "Credenciais",
         "navDiscovery": "Descoberta",
@@ -3698,6 +4765,20 @@ const STUDIO_INSTALLATION_TEXT = {
         "imagerIntro": "Prepare uma imagem do Raspberry Pi OS com as configurações iniciais.",
         "configurationOptions": "Opções de configuração",
         "piModel": "MODELO RASPBERRY PI",
+        "pi5Hint": "Raspberry Pi 5, 500 / 500+ e Compute Module 5",
+        "pi4Hint": "Raspberry Pi 4 modelo B, 400 e Compute Module 4 / 4S",
+        "pi3Hint": "Raspberry Pi 3 modelos A+ / B / B+ e Compute Module 3 / 3+",
+        "piZero2Hint": "Raspberry Pi Zero 2 W",
+        "piZeroWHint": "Raspberry Pi Zero W de primeira geração com um único núcleo",
+        "dashboardMainsailHint": "Painel de controle web do Mainsail",
+        "dashboardFluiddHint": "Painel de controle web do Fluidd",
+        "dashboardBothHint": "Instalar as duas interfaces de controle em paralelo",
+        "dashboardBoth": "Ambas (Mainsail e Fluidd)",
+        "hostExample": "por exemplo, 192.168.1.50 ou kace.local",
+        "hostnameExample": "por exemplo, kace.local",
+        "hostKeyAborted": "Conexão cancelada.",
+        "hostKeyClearing": "Removendo a chave armazenada do dispositivo…",
+        "hostKeyClearFailed": "Não foi possível atualizar com segurança o repositório de chaves SSH. A conexão continua bloqueada.",
         "osDashboard": "INTERFACE WEB",
         "imageSource": "ORIGEM DA IMAGEM",
         "targetStorage": "SD / USB DE DESTINO",
@@ -3723,7 +4804,7 @@ const STUDIO_INSTALLATION_TEXT = {
         "enableSsh": "Habilitar SSH",
         "sshHint": "Permite conectar ao Pi após a inicialização e abrir a área SSH.",
         "installCrowsnest": "Instalar Crowsnest (câmera web)",
-        "crowsnestHint": "Instala o serviço de câmera web. Deixe desabilitado se não há câmera.",
+        "crowsnestHint": "Instala ou configura o serviço de câmera web. Se a imagem já inclui Crowsnest, deixar desmarcado preserva a instalação e o estado do serviço.",
         "passwordAuth": "Habilitar autenticação por senha",
         "passwordAuthHint": "Permite entrar com a senha informada. Desabilite somente se as chaves SSH já estão configuradas.",
         "relayEnabled": "O Pi controla a energia por um relé GPIO",
@@ -3740,7 +4821,30 @@ const STUDIO_INSTALLATION_TEXT = {
         "cancel": "Cancelar",
         "flashingComplete": "Gravação concluída!",
         "provisioned": "Cartão SD gravado e configurado!",
+        "readbackVerified": "Leitura do SD verificada: a imagem do sistema gravada corresponde ao checksum SHA-256.",
+        "readbackSkipped": "A leitura de verificação do SD foi ignorada. A imagem gravada não foi conferida por uma nova leitura.",
+        "readbackScope": "A leitura confere a imagem do sistema antes de adicionar a configuração de inicialização. Não verifica a configuração posterior nem a instalação do KACE.",
+        "flashNextSteps": "Ejete o cartão com segurança, insira-o na Pi, ligue-a e abra Descoberta.",
+        "readbackEvidenceMissing": "Não há um resultado válido do gravador para esta operação. Não é possível confirmar a preparação do SD.",
         "eject": "Ejetar cartão SD",
+        "ejecting": "Ejetando…",
+        "ejectSafe": "Pode remover",
+        "ejectSafeHint": "O cartão SD pode ser removido com segurança.",
+        "ejectNoDrive": "Não há uma operação de gravação concluída para ejetar o cartão.",
+        "ejectFailed": "Não foi possível ejetar o cartão SD. Mantenha-o inserido e tente novamente.",
+        "ejectDesktopOnly": "A ejeção está disponível apenas no aplicativo desktop para Windows.",
+        "recoveryConnected": "Conexão com a Pi restabelecida.",
+        "recoveryWaiting": "SSH recuperado. Aguardando até 45 segundos a verificação da instalação salva pelo KACE. Nenhum reinício ou instalação é repetido.",
+        "recoveryComplete": "printer.cfg e os arquivos necessários foram instalados e verificados na Pi.",
+        "recoveryPending": "O progresso da instalação foi preservado, mas a conclusão ainda precisa ser verificada. Use Continuar instalação para retomar com validação no PC.",
+        "recoveryUnavailable": "Não foi possível verificar o estado da instalação. Atualize a conexão para consultar o estado salvo antes de continuar.",
+        "aboutSsh": "Sobre habilitar SSH",
+        "aboutCrowsnest": "Sobre o Crowsnest",
+        "aboutPasswordAuth": "Sobre a autenticação por senha",
+        "aboutRelay": "Sobre o controle de energia por relé GPIO",
+        "aboutReadback": "Sobre a verificação de leitura do SD",
+        "aboutActiveLow": "Sobre os sinais de relé ativos em nível baixo",
+        "aboutRestart": "Sobre reiniciar o Klipper após ligar a energia",
         "done": "Concluído",
         "sshDisconnected": "Sessão SSH: desconectada",
         "noSshSession": "Não há uma sessão ativa. Escolha um dispositivo em Descoberta.",
@@ -3828,6 +4932,24 @@ const STUDIO_INSTALLATION_TEXT = {
         "hide": "Ocultar",
         "architecture": "Arquitetura",
         "refreshDrives": "Atualizar unidades",
+        "driveScanning": "Procurando unidades removíveis…",
+        "driveEmpty": "Nenhuma unidade removível encontrada.",
+        "driveQueryFailed": "Não foi possível consultar as unidades removíveis.",
+        "driveRisk": "HDD/SSD DE ALTO RISCO",
+        "driveNumber": "Unidade",
+        "driveSerial": "Número de série",
+        "customSelectionChanged": "A imagem personalizada ou o Pi selecionado mudou. Revise a seleção e confirme novamente.",
+        "eraseDrivePhrase": "APAGAR UNIDADE {number}",
+        "driveApprovalExpired": "A unidade selecionada mudou. Revise o destino e confirme novamente.",
+        "customArchAck": "Se o Studio não conseguir verificar a arquitetura desta imagem, confirmo que verifiquei a compatibilidade com o Pi e a arquitetura selecionados.",
+        "flashErrorAction": "Verifique o erro e o destino antes de iniciar a gravação novamente.",
+        "ipRequired": "Insira um endereço IP ou um nome de host.",
+        "ipInvalid": "Endereço inválido. Use letras, números, pontos ou hífens e uma porta opcional.",
+        "ipProbing": "Verificando…",
+        "ipProbeHost": "Verificando {host}…",
+        "ipUnresponsive": "O host não respondeu.",
+        "ipProbeFailed": "Não foi possível acessar SSH (22) ou Moonraker (7125) neste host.",
+        "ipProbeError": "Falha ao verificar a conexão.",
         "theme": "Alternar tema claro/escuro",
         "changeLanguage": "Alterar idioma: {language}",
         "directory": "Diretório remoto",
@@ -3849,12 +4971,39 @@ const STUDIO_INSTALLATION_TEXT = {
         "wifi-password": "Senha Wi-Fi",
         "wifi-password-confirm": "Confirmar senha Wi-Fi",
         "powerPending": "Configuração pendente",
+        "powerState_on": "Ligada", "powerState_off": "Desligada", "powerState_init": "Consultando",
+        "powerState_error": "Erro", "powerState_pending": "Configuração pendente", "powerState_unknown": "Desconhecida",
+        "powerUnknownHint": "Sem conexão: não é possível confirmar o estado da energia da impressora.",
+        "sshConnected": "SSH conectado", "sshDisconnected": "SSH desconectado",
+        "sshRecoveryTrying": "Reconectando à Pi para consultar a instalação…",
+        "sshRecoveryFailed": "Não foi possível reconectar automaticamente. Entre novamente para consultar a instalação salva.",
+        "sshConnectHint": "Selecione um dispositivo em Buscar para conectar.",
+        "sshLost": "A conexão SSH foi perdida. O estado do host é desconhecido; reconecte para consultar a instalação salva.",
+        "terminalClosed": "O terminal terminou. SSH continua conectado. Desconecte e conecte novamente para abrir um terminal.",
+        "workflowHistory": "Etapas e detalhes técnicos",
+        "bootstrapPackages": "Pacotes", "bootstrapPatch": "Configuração do serviço", "bootstrapConfigs": "Configuração",
+        "bootstrapDashboard": "Interface web", "bootstrapClient": "Configuração do cliente", "bootstrapServices": "Serviços",
+        "bootstrapWaiting": "Aguardando início…",
+        "bootstrapStarting": "Iniciando a instalação…", "bootstrapComplete": "Preparação do host e instalação do KACE concluídas.",
+        "stage_PACKAGES": "Instalando pacotes…", "stage_KLIPPER": "Instalando Klipper…",
+        "stage_KLIPPER_FIX": "Configurando o serviço Klipper…", "stage_MOONRAKER": "Instalando Moonraker…",
+        "stage_CONFIGS": "Gravando a configuração…", "stage_MAINSAIL": "Instalando Mainsail…",
+        "stage_FLUIDD": "Instalando Fluidd…", "stage_CLIENT_CFG": "Baixando a configuração do cliente…",
+        "stage_NGINX": "Configurando Nginx…", "stage_SERVICES": "Iniciando serviços…",
+        "stage_CROWSNEST": "Instalando Crowsnest…", "stage_KACE": "Instalando KACE…",
         "verifying": "Verificando imagem...",
         "writing": "Gravando...",
         "search": "Buscar primeira inicialização",
         "searchDone": "A busca automática terminou. A busca manual continua disponível.",
         "stop": "Parar busca",
         "download": "Baixar firmware",
+        "firmwareDownloadIncomplete": "O firmware não foi salvo. Mantenha o nome original e tente novamente a partir da instalação atual.",
+        "configurationDownload": "Baixar configuração",
+        "configurationDownloadHint": "ZIP com printer.cfg gerado e, se escolhidas, macros.cfg. Baixar não instala os arquivos.",
+        "configurationDownloadSaving": "Escolha onde salvar o ZIP de configuração…",
+        "configurationDownloadSuccess": "Configuração baixada. Isto não a aplica à impressora.",
+        "configurationDownloadChanged": "A sessão ou a configuração gerada mudou. Atualize o fluxo atual e tente novamente.",
+        "configurationDownloadFailed": "Não foi possível baixar a configuração gerada. Verifique a conexão e se os arquivos ainda estão disponíveis; depois tente novamente.",
         "progressDrive": "Unidade",
         "progressFlash": "Gravar",
         "progressBoot": "Iniciar",
@@ -3863,6 +5012,37 @@ const STUDIO_INSTALLATION_TEXT = {
         "remoteFiles": "Arquivos remotos",
         "prebakedFamily": "Imagem com Klipper pré-instalado",
         "powerLabel": "Energia",
+        "configurationDiscover": "Buscar configurações salvas",
+        "configurationDiscovering": "Lendo recibos de operações salvas… Nenhuma recuperação está sendo iniciada.",
+        "configurationSelect": "Selecione uma operação salva",
+        "configurationChoose": "Revisar operação selecionada",
+        "configurationReadOnly": "Concluída, somente leitura",
+        "configurationIncomplete": "Manifesto gerado ausente ou inválido; recuperação bloqueada",
+        "configurationInventory": "Host: {host}. Recibos válidos: {count}; entradas rejeitadas: {rejected}. Selecione uma operação para revisá-la; Continuar exige outro clique. O KACE verificará o conteúdo dos arquivos gerados antes da recuperação.",
+        "configurationTruncated": "O inventário atingiu seu limite de tamanho. Outras operações podem existir e não são mostradas. Nenhuma foi selecionada automaticamente.",
+        "configurationDiscoveryFailed": "Não foi possível verificar as operações de configuração salvas.",
+        "configurationSelected": "Operação salva {id} em {host}. Revise esta identidade e clique em Continuar para solicitar recuperação; nada foi retomado ainda.",
+        "powerWaiting": "Aguardando o Moonraker…",
+        "powerTarget": "alvo",
+        "powerOffConfirm": "Desligamento elétrico normal\nHost: {host}\nDispositivo: {device}\nEstado de impressão: {state}\nAquecedores observados:\n{readings}\n\nEstas leituras não comprovam que cortar a energia seja seguro. Confirme que sabe o que este relé alimenta e que a impressora esfriou o suficiente para sua fiação e refrigeração. Cortar a energia agora?",
+        "powerOffProtection": "Desligamento normal bloqueado: a proteção de impressão do Moonraker não foi verificada. Revise e atualize primeiro a configuração de energia.",
+        "powerOffChanged": "As condições mudaram. Revise novamente o destino e o estado da impressora antes do desligamento normal.",
+        "powerOffUnknown": "Desligamento normal bloqueado: faltam informações da impressora ou dos aquecedores.",
+        "powerOffJob": "Desligamento normal bloqueado durante impressão, pausa ou estado desconhecido ou de erro.",
+        "powerOffHeating": "Desligamento normal bloqueado enquanto algum aquecedor tiver um alvo ativo. Desative o aquecimento e aguarde o resfriamento necessário.",
+        "powerOffConfirmation": "O desligamento normal exige nova confirmação: a revisão anterior está ausente, expirou ou já foi usada.",
+        "powerActionFailed": "Não foi possível confirmar a operação de energia. O resultado pode ser desconhecido. Verifique o estado observado antes de outra operação.",
+        "emergencyLabel": "Parada de emergência lógica",
+        "emergencyHint": "Solicita uma parada de emergência do Klipper. Não corta a energia elétrica.",
+        "emergencyConfirm": "Solicitar uma parada de emergência do Klipper em {host}?\n\nÉ uma parada lógica, NÃO um corte de energia elétrica. Não depende da revisão de desligamento normal. Se a rede ou o host estiver indisponível, use o procedimento de emergência física desta impressora.",
+        "emergencyRequested": "O Klipper confirmou a solicitação de emergência lógica. O Studio não enviou um comando de corte ao relé. Verifique fisicamente a energia e o estado real da impressora, e siga seu procedimento de recuperação.",
+        "emergencyUnknown": "Não foi possível confirmar a solicitação de emergência lógica. O resultado é desconhecido e não haverá nova tentativa automática. O Studio não enviou um comando de corte ao relé. Use o procedimento de emergência física se necessário e verifique o estado real da energia.",
+        "moonrakerAccess": "Acesso ao Moonraker",
+        "moonrakerVerifyIpFailed": "Não foi possível verificar o IP deste computador.",
+        "moonrakerAuthorizeFailed": "A autorização do Moonraker falhou.",
+        "moonrakerAuthorizeConfirm": "Permitir que {ip} controle o Moonraker em {host}?\n\nIsto concede acesso persistente a partir desse IP, incluindo Mainsail e a energia da impressora. O Moonraker reiniciará se a configuração mudar. Execute o bootstrap primeiro se o Moonraker não estiver instalado.",
+        "moonrakerAuthorized": "Acesso ao Moonraker autorizado. O Mainsail já pode se conectar a partir deste IP.",
+        "moonrakerAlreadyAuthorized": "Este IP já está autorizado em moonraker.conf.",
         "ssidPlaceholder": "Nome da rede / SSID"
     }
 };
@@ -3915,6 +5095,10 @@ function setStudioLanguage(language, persist = true) {
     try { localStorage.setItem('kace_language', language); } catch (_) { /* Optional cache. */ }
     if (typeof userPreferences !== 'undefined') userPreferences.language = language;
     applyStudioLanguage();
+    for (const option of document.getElementById('drive-select')?.options || []) {
+        const drive = driveIdentitySnapshots.get(String(option.value));
+        if (drive) option.textContent = driveOptionText(drive);
+    }
     ['scan-status-text', 'discovery-scan-title', 'discovery-scan-detail', 'printer-power-state'].forEach(id => {
         const element = document.getElementById(id);
         if (!element) return;

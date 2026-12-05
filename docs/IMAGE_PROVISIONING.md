@@ -41,14 +41,35 @@ qualify the printer configuration or firmware.
 
 ## Validation boundary
 
+For a custom raw image Studio compares the SHA-256 of the resolved bytes with
+reviewed raw-image identities. A known architecture mismatch is rejected for
+any selection. An unknown digest requires the operator's explicit compatibility
+confirmation in the write dialog. A custom pre-baked image still requires its
+image-bound service attestation; a conflicting architecture declaration fails.
+
+Pre-baked injection requires a readable single-line `cmdline.txt` and an
+unambiguous first-run trigger. An unrelated boot action is preserved and the
+operation fails before injecting credentials. The script checks the effective
+SSH service and socket state when SSH is disabled. Runtime failures use the
+existing bounded retry and diagnostic files on the boot volume.
+
+Readback is enabled by default. The final provisioned-card dialog reports the
+writer's operation-bound result explicitly: image readback verified or readback
+skipped. A verification discrepancy, missing/incompatible evidence, cancelled or
+superseded operation, or subsequent boot-injection failure cannot open the success
+dialog. Readback checks the image bytes at the writing stage, before first-boot
+configuration injection; it does not verify those later edits or KACE installation.
+Eject remains a separate operation with its own confirmed result.
+
 Automated tests exercise profile selection, manifest/attestation rejection,
 shared cache reuse, boot injection, frontend bridge arguments and shell
 provisioning with sandboxed downloads/services. They do not prove a physical
 SD write, Pi boot or printer readiness. Klipper requires the normal printer/MCU
 configuration workflow before it can be ready to print.
 
-Safe eject compares the same hardware identity fields in Python and PowerShell:
-disk number, model, serial, path, capacity, bus type, and system/boot flags.
+Safe eject starts with the completed operation's receipt. Python compares
+disk number, serial, path, bus type and system/boot flags with the current disk.
+PowerShell also rechecks current model and capacity immediately before removal.
 The content-derived UniqueId is excluded from eject comparisons because writing
 an image can change it. A confirmed native eject ends the operation immediately.
 Fallback verification queries CIM partitions: no rows is a valid result for an
@@ -57,6 +78,24 @@ removal still requires confirmed native removal or the existing identity,
 offline and unmounted checks. PowerShell results use UTF-8 for localized errors.
 
 ## First-boot readiness and retry
+
+Before renaming a pre-baked image's printer account, `firstrun.sh` persists
+`kace-firstrun-user.state` on the boot partition. This versioned record retains
+the original username, UID and home plus the requested destination independently
+of `kace-firstrun.state` attempt/status updates. Its write, atomic replacement
+and flushes must succeed before account changes begin.
+
+A retry verifies the saved identity against the current account and home, then
+repairs a missing legacy-home symlink even if the login was already renamed.
+A correct alias is retained; conflicting directories, wrong symlinks, changed
+identity or an incomplete home move require manual recovery without deleting or
+merging content. A prior migration with no trustworthy original identity also
+requires recovery. Inspect both state files, the first-run log and the actual
+accounts/homes before retrying; do not fabricate identity to bypass the guard.
+After a rename, completion requires the alias to resolve to the target home, preserving legacy
+virtual-environment paths consumed by KACE's bootstrap. The existing three-attempt
+bound remains in effect. Linux shell regressions in `test_firstrun_retry.py` use
+simulated accounts and real symlinks; they do not qualify a physical Pi boot.
 
 Moonraker API, relay readiness/ON and MCU discovery deadlines use Python's
 monotonic clock. NTP corrections to the image's initial wall clock do not shorten

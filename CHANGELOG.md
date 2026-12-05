@@ -6,6 +6,49 @@ uncommitted changes or current CI, packaging or physical qualification.
 
 [README](README.md) covers current usage; [ROADMAP](ROADMAP.md) covers pending work.
 
+## [0.6.0-rc.1] - 2026-11-16 (preparation; unpublished)
+
+- The November 25 bench candidate pins the Core runtime that generates plain
+  ASCII comments and starter macro descriptions in English, Spanish and
+  Portuguese. The release contract records the exact runtime and bootstrap.
+- Add explicit configuration-only launch and bounded discovery/recovery of
+  interrupted operations. Reconnection alone never resumes or completes them.
+- Acquire the runtime update lock before official Core launches, identity reads
+  and result verification; reject a pending update journal.
+- Publish SFTP downloads only for the originating session, preserve destination
+  files on failure, and isolate malformed discovery responses.
+- Bound Moonraker requests and response bodies; reject redirects and never retry
+  a power POST automatically. Normal OFF requires fresh device protection,
+  permitted printer state, finite temperatures, zero targets and a one-use
+  confirmation. Emergency stop remains a logical Klipper request, not proof of
+  electrical disconnection. Explain persistent IP authorization in EN/ES/PT.
+- Select setuptools 84.1.0 in the development requirement and hashed lock.
+  Existing environments are not upgraded; clean installation and rebuild remain
+  pending. Keep storage refresh and network probes isolated in unit tests.
+- Pin Core 0.10.0-rc.1 runtime and bootstrap to published immutable commits.
+  Remote runtime files, installer and bootstrap have been verified by SHA-256;
+  runtime_status=pinned records input identity, not CI, package or hardware
+  qualification.
+- Bundle the corrected Core preflight engine: readable container input copies
+  remain under a private host-side parent without adding Docker capabilities.
+  Require the real loader and cross-project contract gate before packaging.
+- Bench executables share this prerelease version. Match the Studio commit
+  and executable SHA-256 to the build manifest and qualification report.
+  Manual hardware E2E remains pending for the November 25 candidate.
+
+- Stage new SSH host keys in memory and publish trust through the locked atomic
+  writer, preserving previous keys on temporary-write or replacement failure.
+- Persist original pre-baked account identity before rename and repair its legacy
+  home alias on retry; preserve conflicts for explicit manual recovery.
+- Show operation-bound image readback as verified or skipped after successful
+  provisioning; reject missing/stale evidence and keep SSH errors independent.
+- Validate durable checkpoint structure against producer-generated fixtures and
+  require saved MCU verification evidence before displaying completion.
+- Localize critical reconnect, readback, eject and accessible help in EN/ES/PT;
+  preserve live state on language changes and discard obsolete eject replies.
+- Move keyboard focus into Credentials after Imager Next while preserving
+  sidebar, validation and terminal focus behavior.
+
 ## [0.5.0-rc.3] - 2026-10-03
 
 - Detect silent SSH transport loss with acknowledged, bounded idle channel probes; retain installation progress and disconnect controls after bootstrap as well as during it.
