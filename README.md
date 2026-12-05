@@ -8,9 +8,7 @@
 
 [![KACE Studio 0.6.0-rc.1](https://img.shields.io/badge/Studio-0.6.0--rc.1-e88c30?style=flat-square)](release-contract.json) [![Status: pre-release](https://img.shields.io/badge/status-pre--release-d29b32?style=flat-square)](#project-status) [![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square)](#platform-and-requirements) [![Python 3.11 / 3.12](https://img.shields.io/badge/Python-3.11%20%2F%203.12-3776AB?style=flat-square&logo=python&logoColor=white)](docs/DEVELOPMENT.md) [![CI / tests](https://img.shields.io/github/actions/workflow/status/3D-uy/KACE-studio/ci.yml?branch=main&style=flat-square&label=CI%20%2F%20tests&logo=githubactions&logoColor=white)](https://github.com/3D-uy/KACE-studio/actions/workflows/ci.yml) [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-2d718f?style=flat-square)](LICENSE) [![GitHub stars](https://img.shields.io/github/stars/3D-uy/KACE-studio?style=flat-square&logo=github&label=stars&color=e3b341)](https://github.com/3D-uy/KACE-studio) [![WebView2 Runtime](https://img.shields.io/badge/renderer-WebView2-0078D4?style=flat-square)](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) [![KACE integration](https://img.shields.io/badge/integration-KACE-e88c30?style=flat-square)](#kace-integration) [![PyWebView](https://img.shields.io/badge/desktop-PyWebView-454545?style=flat-square)](requirements.txt)
 
-**KACE Studio 0.6.0-rc.1 for controlled bench testing.** Sign in to GitHub, download and extract the Actions artifact for Windows x64. The build uses KACE Core 0.10.0-rc.1. An independent Windows runner reproduced the unsigned EXE from commit `05c2118`. Physical qualification is pending. [Bench artifact](https://github.com/3D-uy/KACE-studio/actions/runs/45675094914/artifacts/15050854569) · [CI and independent build](https://github.com/3D-uy/KACE-studio/actions/runs/45675094914)
-
-In the extracted directory, run `Get-FileHash .\KACE-studio.exe -Algorithm SHA256`. The EXE should match `dcd9f403f5d1aadae97f7c44acf6b3429e975e265f753f0f80d0994eb160568e`.
+**KACE Studio 0.6.0-rc.1 for controlled bench testing.** Sign in to GitHub, download and extract the Actions artifact for Windows x64. The build uses KACE Core 0.10.0-rc.1. An independent Windows runner reproduced the unsigned EXE from commit `86d7573`. Physical qualification is pending. [Bench artifact](https://github.com/3D-uy/KACE-studio/actions/runs/47545770459/artifacts/15943716386) · [CI and independent build](https://github.com/3D-uy/KACE-studio/actions/runs/47545770459)
 
 🌐 [English](README.md) · [Español](docs/es/README.md) · [Português](docs/pt/README.md)
 
@@ -18,7 +16,7 @@ KACE Studio guides you through choosing a Raspberry Pi image, setting up first b
 
 **KACE Studio prepares the host; KACE configures the printer.**
 
-**[⬇ Download 0.5.0-rc.3 for Windows x64 (ZIP)](https://github.com/3D-uy/KACE-studio/releases/download/v0.5.0-rc.3/KACE-Studio-0.5.0-rc.3-Windows-x64.zip)** · [Releases](https://github.com/3D-uy/KACE-studio/releases) · [KACE](https://github.com/3D-uy/KACE)
+**[⬇ Download Studio 0.6.0-rc.1 for Windows x64 (ZIP)](https://github.com/3D-uy/KACE-studio/actions/runs/47545770459/artifacts/15943716386)** · [Previous releases](https://github.com/3D-uy/KACE-studio/releases) · [KACE](https://github.com/3D-uy/KACE)
 
 ## ✨ What Studio does
 
@@ -46,23 +44,18 @@ The Crowsnest checkbox requests installation during provisioning. Leaving it unc
 
 Requires **Windows 10/11 x64** and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/). If Studio cannot open because WebView2 is missing, install Microsoft's **Evergreen Standalone Installer (x64)** and try again.
 
-1. Open [Releases](https://github.com/3D-uy/KACE-studio/releases) and select **v0.5.0-rc.3** (pre-release).
-2. Under **Assets**, download **`KACE-Studio-0.5.0-rc.3-Windows-x64.zip`**. The automatically generated “Source code” archives are for developers.
-3. Right-click the ZIP, choose **Extract All**, and open the extracted folder.
-4. Double-click **`KACE-studio.exe`**. You do not need to install Python or Git.
-5. If Windows shows **“Windows protected your PC”**, this prerelease is **unsigned**. First check that the ZIP came from this repository and that its SHA-256 matches the release. If it matches and you choose to proceed, select **More info → Run anyway**. If that option is unavailable on a managed computer, contact its administrator.
-6. Start in **Smart Imager**. Connect the intended SD/USB drive and review its identity before writing: **the selected drive will be erased**. Administrator approval is requested for the disk operation.
+1. Sign in to GitHub and download the [verified Windows x64 ZIP](https://github.com/3D-uy/KACE-studio/actions/runs/47545770459/artifacts/15943716386).
+2. Right-click the ZIP, choose **Extract All**, then open PowerShell in the extracted folder.
+3. Run this command and compare its output with the expected SHA-256 of **KACE-studio.exe**.
 
-<details>
-<summary>🔐 Verify the download</summary>
+   ```powershell
+   (Get-FileHash .\KACE-studio.exe -Algorithm SHA256).Hash
+   ```
 
-Compare the result with the SHA-256 published in the release notes and `SHA256SUMS.txt`:
+   SHA-256: `9d9b3b0a48a600870bdd43791fb40ffc51508513341bd9f71a9530c2655a0f8d`
 
-```powershell
-Get-FileHash .\KACE-Studio-0.5.0-rc.3-Windows-x64.zip -Algorithm SHA256
-```
-
-</details>
+4. If the hash matches, double-click **`KACE-studio.exe`**. Windows SmartScreen may display a warning because the executable is unsigned.
+5. Start in **Smart Imager**. Connect the intended SD/USB drive and review its identity before writing: **the selected drive will be erased**. Administrator approval is requested for the disk operation.
 
 ## 🖼️ A look inside Studio
 
@@ -106,7 +99,7 @@ Pi model/architecture combinations and custom-image requirements are detailed in
 
 ## 🧪 Project status
 
-**0.5.0-rc.3 is an unsigned prerelease.** Automated tests and package checks do not establish physical hardware qualification. Real media writing, first boot and printer commissioning still need validation on your equipment.
+**0.6.0-rc.1 is an unsigned prerelease.** Automated tests and package checks do not establish physical hardware qualification. Real media writing, first boot and printer commissioning still need validation on your equipment.
 
 Release builds carry their source commit, checksums and independent Windows rebuild evidence. For signing policy, build contracts, recovery boundaries and qualification, see the [release checklist](RELEASE_CHECKLIST.md) and [roadmap](ROADMAP.md).
 
