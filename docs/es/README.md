@@ -8,7 +8,9 @@
 
 [![KACE Studio 0.6.0-rc.1](https://img.shields.io/badge/Studio-0.6.0--rc.1-e88c30?style=flat-square)](../../release-contract.json) [![Status: pre-release](https://img.shields.io/badge/status-pre--release-d29b32?style=flat-square)](#project-status) [![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square)](#platform-and-requirements) [![Python 3.11 / 3.12](https://img.shields.io/badge/Python-3.11%20%2F%203.12-3776AB?style=flat-square&logo=python&logoColor=white)](../DEVELOPMENT.md) [![CI / tests](https://img.shields.io/github/actions/workflow/status/3D-uy/KACE-studio/ci.yml?branch=main&style=flat-square&label=CI%20%2F%20tests&logo=githubactions&logoColor=white)](https://github.com/3D-uy/KACE-studio/actions/workflows/ci.yml) [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-2d718f?style=flat-square)](../../LICENSE) [![GitHub stars](https://img.shields.io/github/stars/3D-uy/KACE-studio?style=flat-square&logo=github&label=stars&color=e3b341)](https://github.com/3D-uy/KACE-studio) [![WebView2 Runtime](https://img.shields.io/badge/renderer-WebView2-0078D4?style=flat-square)](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) [![KACE integration](https://img.shields.io/badge/integration-KACE-e88c30?style=flat-square)](#kace-integration) [![PyWebView](https://img.shields.io/badge/desktop-PyWebView-454545?style=flat-square)](../../requirements.txt)
 
-**El candidato de código 0.6.0-rc.1 está en preparación; sus entradas de distribución de Core 0.10.0-rc.1 están publicadas y verificadas mediante SHA-256.** La descarga y los pasos de instalación siguientes identifican el paquete histórico 0.5.0-rc.3. No contienen ni validan estos cambios de código. Siguen pendientes la CI en un runner limpio, un paquete nuevo y la calificación física.
+**KACE Studio 0.6.0-rc.1 para pruebas controladas en banco.** Inicia sesión en GitHub, descarga el artefacto de Actions para Windows x64 y extrae el ZIP. La compilación usa KACE Core 0.10.0-rc.1. Un segundo entorno Windows reprodujo el EXE sin firma del commit `05c2118`. La calificación física sigue pendiente. [Artefacto para el banco](https://github.com/3D-uy/KACE-studio/actions/runs/45675094914/artifacts/15050854569) · [CI y reconstrucción independiente](https://github.com/3D-uy/KACE-studio/actions/runs/45675094914)
+
+Desde la carpeta extraída, ejecuta `Get-FileHash .\KACE-studio.exe -Algorithm SHA256`. El SHA-256 del EXE debe ser `dcd9f403f5d1aadae97f7c44acf6b3429e975e265f753f0f80d0994eb160568e`.
 
 🌐 [English](../../README.md) · [Español](README.md) · [Português](../pt/README.md)
 
@@ -16,7 +18,7 @@ KACE Studio te guía para elegir una imagen de Raspberry Pi, configurar el prime
 
 **KACE Studio prepara el host; KACE configura la impresora.**
 
-**[⬇ Descargar para Windows x64 (ZIP)](https://github.com/3D-uy/KACE-studio/releases/download/v0.5.0-rc.3/KACE-Studio-0.5.0-rc.3-Windows-x64.zip)** · [Releases](https://github.com/3D-uy/KACE-studio/releases) · [KACE](https://github.com/3D-uy/KACE)
+**[⬇ Descargar 0.5.0-rc.3 para Windows x64 (ZIP)](https://github.com/3D-uy/KACE-studio/releases/download/v0.5.0-rc.3/KACE-Studio-0.5.0-rc.3-Windows-x64.zip)** · [Releases](https://github.com/3D-uy/KACE-studio/releases) · [KACE](https://github.com/3D-uy/KACE)
 
 ## ✨ Qué hace Studio
 

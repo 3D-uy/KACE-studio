@@ -8,7 +8,9 @@ Prioridades deste código, sem datas prometidas ou afirmações de qualificaçã
 
 Existem imagem guiada, primeira inicialização, Discovery, SSH/SFTP, progresso do bootstrap e recuperação do checkpoint KACE. Python mantém a autoridade; o frontend deve respeitar validações, identidades de operação e resultados terminais.
 
-As correções no código acrescentam busca remota explícita de operações após reabrir, publicação SFTP ligada à identidade, requisições Moonraker limitadas e desligamento normal revisado com ação separada de parada de emergência Klipper. Reconexão nunca retoma automaticamente; parada de emergência não é isolamento elétrico. A autorização persistente de IP está alinhada em EN/ES/PT. Essas alterações locais não qualificam WebView2 nativo, o EXE histórico, primeiro boot nem comportamento físico da energia. Faltam gates de runner limpo, pacote imutável e E2E manuais.
+As correções no código acrescentam busca remota explícita de operações após reabrir, publicação SFTP ligada à identidade, requisições Moonraker limitadas e desligamento normal revisado com ação separada de parada de emergência Klipper. Reconexão nunca retoma automaticamente; parada de emergência não é isolamento elétrico. A autorização persistente de IP está alinhada em EN/ES/PT.
+
+O pacote de bancada de `05c2118` passou pelos testes de código, pela inicialização com WebView2 e pela compilação independente no Windows. Falta testar a primeira inicialização do Pi e o controle físico da alimentação na bancada. [Artefato e soma de verificação](README.md) · [Resultados da CI](https://github.com/3D-uy/KACE-studio/actions/runs/45675094914)
 
 ## 🧭 Prioridades
 
@@ -17,9 +19,9 @@ A ajuda do Crowsnest esclarece que desmarcar a opção preserva uma instalação
 | Prioridade | Resultado exigido | Referência |
 | --- | --- | --- |
 | 1 · Validação da interface | Verificar seletores/ícones do Imager, teclado e foco, credenciais, SFTP persistente e recuperação tanto no código quanto no WebView2 nativo. | [Desenvolvimento (EN)](../../docs/DEVELOPMENT.md) |
-| 2 · Evidência de código e pacote | Conciliar a matriz suportada de SO/Python; validar depois bootstrap de código/empacotado, assets web exatos e smoke do renderer empacotado. | [Checklist (EN)](../../RELEASE_CHECKLIST.md) |
+| 2 · Evidência de código e pacote | Repetir no commit de integração a matriz de SO/Python e as verificações do bootstrap, dos recursos empacotados e do WebView2. | [Checklist (EN)](../../RELEASE_CHECKLIST.md) |
 | 3 · Qualificação controlada | Testar identidade real do destino, elevação, leitura de verificação, ejeção, primeira inicialização, SSH/SFTP e conclusão KACE sob controle do operador. | [Provisionamento (EN)](../../docs/IMAGE_PROVISIONING.md) |
-| 4 · Distribuição e manutenção | Distribuir o candidato atual sem Authenticode, mantendo SHA-256, manifesto de release, atestação do rebuild independente e commit exato de origem. Adiar a assinatura para uma release assinada futura, preservando seu gate. Manter paridade de idiomas e evidência de regressão. | [Checklist (EN)](../../RELEASE_CHECKLIST.md) |
+| 4 · Distribuição e manutenção | Para uma distribuição pública, obter autorização e guardar o executável do commit exato da main, o SHA-256, o manifesto e o atestado da compilação independente no Windows. Aplicar a política de assinatura dessa versão. | [Checklist (EN)](../../RELEASE_CHECKLIST.md) |
 
 ## Limites de escopo
 
