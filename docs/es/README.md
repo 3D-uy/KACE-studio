@@ -8,15 +8,13 @@
 
 [![KACE Studio 0.6.0-rc.1](https://img.shields.io/badge/Studio-0.6.0--rc.1-e88c30?style=flat-square)](../../release-contract.json) [![Status: pre-release](https://img.shields.io/badge/status-pre--release-d29b32?style=flat-square)](#project-status) [![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square)](#platform-and-requirements) [![Python 3.11 / 3.12](https://img.shields.io/badge/Python-3.11%20%2F%203.12-3776AB?style=flat-square&logo=python&logoColor=white)](../DEVELOPMENT.md) [![CI / tests](https://img.shields.io/github/actions/workflow/status/3D-uy/KACE-studio/ci.yml?branch=main&style=flat-square&label=CI%20%2F%20tests&logo=githubactions&logoColor=white)](https://github.com/3D-uy/KACE-studio/actions/workflows/ci.yml) [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-2d718f?style=flat-square)](../../LICENSE) [![GitHub stars](https://img.shields.io/github/stars/3D-uy/KACE-studio?style=flat-square&logo=github&label=stars&color=e3b341)](https://github.com/3D-uy/KACE-studio) [![WebView2 Runtime](https://img.shields.io/badge/renderer-WebView2-0078D4?style=flat-square)](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) [![KACE integration](https://img.shields.io/badge/integration-KACE-e88c30?style=flat-square)](#kace-integration) [![PyWebView](https://img.shields.io/badge/desktop-PyWebView-454545?style=flat-square)](../../requirements.txt)
 
-**KACE Studio 0.6.0-rc.1 para pruebas controladas en banco.** Inicia sesión en GitHub, descarga el artefacto de Actions para Windows x64 y extrae el ZIP. La compilación usa KACE Core 0.10.0-rc.1. Un segundo entorno Windows reprodujo el EXE sin firma del commit `86d7573`. La calificación física sigue pendiente. [Artefacto para el banco](https://github.com/3D-uy/KACE-studio/actions/runs/47545770459/artifacts/15943716386) · [CI y reconstrucción independiente](https://github.com/3D-uy/KACE-studio/actions/runs/47545770459)
-
 🌐 [English](../../README.md) · [Español](README.md) · [Português](../pt/README.md)
 
 KACE Studio te guía para elegir una imagen de Raspberry Pi, configurar el primer arranque y escribir una tarjeta SD o unidad USB. Una vez iniciada la Pi, utiliza descubrimiento, SSH y SFTP para continuar la instalación con KACE.
 
 **KACE Studio prepara el host; KACE configura la impresora.**
 
-**[⬇ Descargar Studio 0.6.0-rc.1 para Windows x64 (ZIP)](https://github.com/3D-uy/KACE-studio/actions/runs/47545770459/artifacts/15943716386)** · [Versiones anteriores](https://github.com/3D-uy/KACE-studio/releases) · [KACE](https://github.com/3D-uy/KACE)
+**[⬇ Descargar Studio 0.6.0-rc.1 para Windows x64 (ZIP)](https://github.com/3D-uy/KACE-studio/releases/download/v0.6.0-rc.1/KACE-Studio-0.6.0-rc.1-Windows-x64.zip)** · [Todas las versiones](https://github.com/3D-uy/KACE-studio/releases) · [KACE](https://github.com/3D-uy/KACE)
 
 ## ✨ Qué hace Studio
 
@@ -44,7 +42,14 @@ La casilla Crowsnest solicita su instalación durante la provisión. Si queda de
 
 Requiere **Windows 10/11 x64** y [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/). Si Studio no abre porque falta WebView2, instala el **Evergreen Standalone Installer (x64)** de Microsoft e inténtalo de nuevo.
 
-1. Inicia sesión en GitHub y descarga el [ZIP verificado para Windows x64](https://github.com/3D-uy/KACE-studio/actions/runs/47545770459/artifacts/15943716386).
+1. Descarga el [ZIP para Windows x64](https://github.com/3D-uy/KACE-studio/releases/download/v0.6.0-rc.1/KACE-Studio-0.6.0-rc.1-Windows-x64.zip). Abre PowerShell en la carpeta de descarga y comprueba la huella del ZIP con las [sumas SHA-256 publicadas](https://github.com/3D-uy/KACE-studio/releases/download/v0.6.0-rc.1/SHA256SUMS.txt) antes de extraerlo.
+
+   ```powershell
+   (Get-FileHash .\KACE-Studio-0.6.0-rc.1-Windows-x64.zip -Algorithm SHA256).Hash
+   ```
+
+   ZIP SHA-256 · `952512b95c15a77194a6070804b7a46f925e8e7ad18da5b1c093024aa61da3c1`
+
 2. Haz clic derecho en el ZIP, selecciona **Extraer todo** y abre PowerShell en la carpeta extraída.
 3. Ejecuta este comando y compara el resultado con el SHA-256 esperado de **KACE-studio.exe**.
 
@@ -52,7 +57,7 @@ Requiere **Windows 10/11 x64** y [Microsoft Edge WebView2 Runtime](https://devel
    (Get-FileHash .\KACE-studio.exe -Algorithm SHA256).Hash
    ```
 
-   SHA-256: `9d9b3b0a48a600870bdd43791fb40ffc51508513341bd9f71a9530c2655a0f8d`
+   EXE SHA-256 · `9d9b3b0a48a600870bdd43791fb40ffc51508513341bd9f71a9530c2655a0f8d`
 
 4. Si la huella coincide, haz doble clic en **`KACE-studio.exe`**. Windows SmartScreen puede mostrar un aviso porque el ejecutable no tiene firma digital.
 5. Comienza en **Smart Imager**. Conecta la SD/USB que quieres usar y revisa su identidad antes de escribir: **se borrará la unidad seleccionada**. La operación de disco solicitará autorización de administrador.
